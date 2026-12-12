@@ -31,8 +31,8 @@ export function renderPublicOppCard(o) {
       <div class="row-between" style="padding-top:12px; border-top:1px solid var(--border-subtle);">
         <span class="badge-mono body-sm">${esc(deadlineText)}</span>
         <div class="row-wrap">
-          <button type="button" class="btn btn-secondary btn-xs" data-action="inspect-public" data-id="${o.id}">Details</button>
-          <button type="button" class="btn btn-primary btn-xs" data-action="match-in-dash" data-id="${o.id}">Match in Dashboard</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="inspect-public" data-id="${o.id}">Details</button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="match-in-dash" data-id="${o.id}">Match in Dashboard</button>
         </div>
       </div>
     </article>
@@ -45,31 +45,19 @@ export function renderDashboardOppCard(o, { showIgnore = true } = {}) {
 
   return `
     <article class="card card-interactive stack-md">
-      <div class="row-between" style="align-items:flex-start;">
-        <div class="stack-sm" style="flex:1; min-width:240px;">
-          <div class="row-wrap">
-            ${matchBadge(o.match_score)}
-            ${eligibilityBadge(o.eligibility_status)}
-            ${fundingBadge(o.funding_classification)}
-            ${verificationBadge(o.verification_status)}
-          </div>
-
-          <div>
-            <h3 class="heading-sm">${esc(o.title)}</h3>
-            <p class="body-sm" style="margin-top:2px;">
-              <strong>${esc(o.organization)}</strong> · ${esc(o.country || o.region || "Global")} · ${esc(formatEnum(o.category || "RESEARCH_INTERNSHIP"))} · ${esc(locationText)}
-            </p>
-          </div>
+      <div class="stack-sm">
+        <div class="row-wrap">
+          ${matchBadge(o.match_score)}
+          ${eligibilityBadge(o.eligibility_status)}
+          ${fundingBadge(o.funding_classification)}
+          ${verificationBadge(o.verification_status)}
         </div>
 
-        <div class="row-wrap">
-          <button type="button" class="btn btn-secondary btn-xs" data-action="toggle-save" data-id="${o.id}" data-next="${o.saved ? 0 : 1}">
-            ${ICON.bookmark(!!o.saved, "sm")}
-            <span>${o.saved ? "Saved" : "Save"}</span>
-          </button>
-          <button type="button" class="btn btn-primary btn-xs" data-action="inspect-dash" data-id="${o.id}">
-            <span>View details</span>
-          </button>
+        <div>
+          <h3 class="heading-sm">${esc(o.title)}</h3>
+          <p class="body-sm" style="margin-top:2px;">
+            <strong>${esc(o.organization)}</strong> · ${esc(o.country || o.region || "Global")} · ${esc(formatEnum(o.category || "RESEARCH_INTERNSHIP"))} · ${esc(locationText)}
+          </p>
         </div>
       </div>
 
@@ -81,8 +69,16 @@ export function renderDashboardOppCard(o, { showIgnore = true } = {}) {
         </div>
 
         <div class="row-wrap">
-          ${showIgnore ? `<button type="button" class="btn btn-ghost btn-xs" data-action="toggle-ignore" data-id="${o.id}" data-next="${o.ignored ? 0 : 1}">${o.ignored ? "Restore" : "Ignore"}</button>` : ""}
-          ${o.official_url ? `<a class="btn btn-ghost btn-xs" href="${esc(o.official_url)}" target="_blank" rel="noopener">Official Portal ${ICON.external("sm")}</a>` : ""}
+          ${showIgnore ? `<button type="button" class="btn btn-secondary btn-sm" data-action="toggle-ignore" data-id="${o.id}" data-next="${o.ignored ? 0 : 1}">${o.ignored ? "Restore" : "Ignore"}</button>` : ""}
+          ${o.official_url ? `<a class="btn btn-secondary btn-sm" href="${esc(o.official_url)}" target="_blank" rel="noopener">Official Portal ${ICON.external("sm")}</a>` : ""}
+          <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-save" data-id="${o.id}" data-next="${o.saved ? 0 : 1}">
+            ${ICON.bookmark(!!o.saved, "sm")}
+            <span>${o.saved ? "Saved" : "Save"}</span>
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" data-action="inspect-dash" data-id="${o.id}">
+            <span>View details</span>
+            ${ICON.arrowRight("sm")}
+          </button>
         </div>
       </div>
     </article>

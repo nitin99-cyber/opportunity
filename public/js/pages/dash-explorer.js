@@ -15,6 +15,17 @@ export async function renderDashExplorer(root) {
   await refreshDashboardState().catch(() => {});
 
   const f = state.explorerFilters;
+  const advancedKeys = [
+    f.country && f.country !== "ALL",
+    f.work_mode && f.work_mode !== "ALL",
+    f.institution_type && f.institution_type !== "ALL",
+    f.application_status && f.application_status !== "ALL",
+    f.eligibility && f.eligibility !== "ALL",
+    f.verification && f.verification !== "ALL",
+    f.sort && f.sort !== "score"
+  ];
+  const activeAdvancedCount = advancedKeys.filter(Boolean).length;
+  let moreFiltersOpen = activeAdvancedCount > 0;
 
   const shellBody = `
     <section class="page-intro animate-reveal">
@@ -30,119 +41,155 @@ export async function renderDashExplorer(root) {
       </div>
     </section>
 
-    <section class="card-recessed grid-4 animate-reveal animate-delay-1" style="gap:12px;">
-      <div class="field" style="grid-column:span 2;">
-        <label>Search (Keyword, Org, Research Area, Skills)</label>
-        <input type="search" id="exp-q" class="input" placeholder="e.g. cryptography, IIT Bombay, CERN, ML…" value="${esc(f.q)}">
+    <section class="card-recessed stack-md animate-reveal animate-delay-1" aria-label="Search and filters">
+      <div class="row-between">
+        <h2 class="heading-sm" style="margin:0;">Search &amp; Essential Filters</h2>
+        <button type="button" class="btn btn-secondary btn-sm" id="exp-more-toggle" aria-expanded="${moreFiltersOpen ? "true" : "false"}" aria-controls="exp-more-filters">
+          <span>${moreFiltersOpen ? "Hide Extra Filters" : "More Filters"}</span>
+          ${activeAdvancedCount > 0 ? `<span class="badge badge-primary">${activeAdvancedCount}</span>` : ""}
+        </button>
       </div>
-      <div class="field">
-        <label>Region</label>
-        <select id="exp-region" class="select">
-          ${["Worldwide", "India", "Europe", "North America", "Asia"].map(r => `<option value="${r}" ${f.region === r ? "selected" : ""}>${r}</option>`).join("")}
-        </select>
-      </div>
-      <div class="field">
-        <label>Country</label>
-        <input type="text" id="exp-country" class="input" placeholder="All countries" value="${f.country === "ALL" ? "" : esc(f.country)}">
-      </div>
-      <div class="field">
-        <label>Organization Type</label>
-        <select id="exp-inst" class="select">
-          <option value="ALL" ${f.institution_type === "ALL" ? "selected" : ""}>All Organizations</option>
-          <option value="IIT" ${f.institution_type === "IIT" ? "selected" : ""}>IITs (23)</option>
-          <option value="NIT" ${f.institution_type === "NIT" ? "selected" : ""}>NITs (31)</option>
-          <option value="IIIT" ${f.institution_type === "IIIT" ? "selected" : ""}>IIITs (26)</option>
-          <option value="GOV_RESEARCH" ${f.institution_type === "GOV_RESEARCH" ? "selected" : ""}>Government Research Orgs</option>
-          <option value="INTERNATIONAL" ${f.institution_type === "INTERNATIONAL" ? "selected" : ""}>International Universities &amp; Labs</option>
-          <option value="COMPANY" ${f.institution_type === "COMPANY" ? "selected" : ""}>Companies</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>Opportunity Type</label>
-        <select id="exp-cat" class="select">
-          <option value="ALL" ${f.category === "ALL" ? "selected" : ""}>All Opportunities</option>
-          <option value="SUMMER_INTERNSHIP" ${f.category === "SUMMER_INTERNSHIP" ? "selected" : ""}>Summer Internship</option>
-          <option value="WINTER_INTERNSHIP" ${f.category === "WINTER_INTERNSHIP" ? "selected" : ""}>Winter Internship</option>
-          <option value="FELLOWSHIP" ${f.category === "FELLOWSHIP" ? "selected" : ""}>Fellowship</option>
-          <option value="RESEARCH_INTERNSHIP" ${f.category === "RESEARCH_INTERNSHIP" ? "selected" : ""}>Research Internship</option>
-          <option value="PROJECT_ASSISTANT" ${f.category === "PROJECT_ASSISTANT" ? "selected" : ""}>Project Assistant</option>
-          <option value="GOV_INTERNSHIP" ${f.category === "GOV_INTERNSHIP" ? "selected" : ""}>Government Internship</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>Funding</label>
-        <select id="exp-fund" class="select">
-          <option value="FULLY_FUNDED_PREFERRED" ${f.funding === "FULLY_FUNDED_PREFERRED" ? "selected" : ""}>Fully Funded Preferred</option>
-          <option value="FULLY_FUNDED" ${f.funding === "FULLY_FUNDED" ? "selected" : ""}>Fully Funded Only</option>
-          <option value="SUBSTANTIALLY_FUNDED" ${f.funding === "SUBSTANTIALLY_FUNDED" ? "selected" : ""}>Substantially Funded+</option>
-          <option value="PARTIALLY_FUNDED" ${f.funding === "PARTIALLY_FUNDED" ? "selected" : ""}>Partially Funded</option>
-          <option value="STIPEND_ONLY" ${f.funding === "STIPEND_ONLY" ? "selected" : ""}>Stipend Only</option>
-          <option value="UNFUNDED" ${f.funding === "UNFUNDED" ? "selected" : ""}>Unfunded</option>
-          <option value="PAID" ${f.funding === "PAID" ? "selected" : ""}>Paid / Stipend</option>
-          <option value="ALL" ${f.funding === "ALL" ? "selected" : ""}>All Funding</option>
-        </select>
-      </div>
-      <div class="field">
-        <label>Work Mode · Season</label>
-        <div class="row-wrap" style="gap:6px;">
-          <select id="exp-mode" class="select" style="flex:1;">
-            <option value="ALL" ${f.work_mode === "ALL" ? "selected" : ""}>All Modes</option>
-            <option value="ON_SITE" ${f.work_mode === "ON_SITE" ? "selected" : ""}>On-site</option>
-            <option value="HYBRID" ${f.work_mode === "HYBRID" ? "selected" : ""}>Hybrid</option>
-            <option value="REMOTE" ${f.work_mode === "REMOTE" ? "selected" : ""}>Remote</option>
+
+      <div class="grid-4" style="gap:12px;">
+        <div class="field" style="grid-column:1 / -1;">
+          <label for="exp-q">Search Opportunities (Keyword, Organization, Research Area, Skills)</label>
+          <input type="search" id="exp-q" class="input" placeholder="e.g. cryptography, IIT Bombay, CERN, ML…" value="${esc(f.q)}">
+        </div>
+
+        <div class="field">
+          <label for="exp-region">Region</label>
+          <select id="exp-region" class="select">
+            ${["Worldwide", "India", "Europe", "North America", "Asia"].map(r => `<option value="${r}" ${f.region === r ? "selected" : ""}>${r}</option>`).join("")}
           </select>
-          <select id="exp-season" class="select" style="flex:1;">
+        </div>
+
+        <div class="field">
+          <label for="exp-cat">Opportunity Type</label>
+          <select id="exp-cat" class="select">
+            <option value="ALL" ${f.category === "ALL" ? "selected" : ""}>All Opportunities</option>
+            <option value="SUMMER_INTERNSHIP" ${f.category === "SUMMER_INTERNSHIP" ? "selected" : ""}>Summer Internship</option>
+            <option value="WINTER_INTERNSHIP" ${f.category === "WINTER_INTERNSHIP" ? "selected" : ""}>Winter Internship</option>
+            <option value="FELLOWSHIP" ${f.category === "FELLOWSHIP" ? "selected" : ""}>Fellowship</option>
+            <option value="RESEARCH_INTERNSHIP" ${f.category === "RESEARCH_INTERNSHIP" ? "selected" : ""}>Research Internship</option>
+            <option value="PROJECT_ASSISTANT" ${f.category === "PROJECT_ASSISTANT" ? "selected" : ""}>Project Assistant</option>
+            <option value="GOV_INTERNSHIP" ${f.category === "GOV_INTERNSHIP" ? "selected" : ""}>Government Internship</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="exp-fund">Funding Preference</label>
+          <select id="exp-fund" class="select">
+            <option value="FULLY_FUNDED_PREFERRED" ${f.funding === "FULLY_FUNDED_PREFERRED" ? "selected" : ""}>Fully Funded Preferred</option>
+            <option value="FULLY_FUNDED" ${f.funding === "FULLY_FUNDED" ? "selected" : ""}>Fully Funded Only</option>
+            <option value="SUBSTANTIALLY_FUNDED" ${f.funding === "SUBSTANTIALLY_FUNDED" ? "selected" : ""}>Substantially Funded+</option>
+            <option value="PARTIALLY_FUNDED" ${f.funding === "PARTIALLY_FUNDED" ? "selected" : ""}>Partially Funded</option>
+            <option value="STIPEND_ONLY" ${f.funding === "STIPEND_ONLY" ? "selected" : ""}>Stipend Only</option>
+            <option value="UNFUNDED" ${f.funding === "UNFUNDED" ? "selected" : ""}>Unfunded</option>
+            <option value="PAID" ${f.funding === "PAID" ? "selected" : ""}>Paid / Stipend</option>
+            <option value="ALL" ${f.funding === "ALL" ? "selected" : ""}>All Funding</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="exp-season">Season</label>
+          <select id="exp-season" class="select">
             <option value="Summer 2027" ${f.season === "Summer 2027" ? "selected" : ""}>Summer 2027</option>
             <option value="Winter 2026" ${f.season === "Winter 2026" ? "selected" : ""}>Winter 2026</option>
             <option value="ALL" ${f.season === "ALL" ? "selected" : ""}>All Seasons</option>
           </select>
         </div>
       </div>
-      <div class="field">
-        <label>Status · Eligibility</label>
-        <div class="row-wrap" style="gap:6px;">
-          <select id="exp-status" class="select" style="flex:1;">
-            <option value="ALL" ${f.application_status === "ALL" ? "selected" : ""}>All Statuses</option>
-            <option value="OPEN" ${f.application_status === "OPEN" ? "selected" : ""}>Open</option>
-            <option value="UPCOMING" ${f.application_status === "UPCOMING" ? "selected" : ""}>Upcoming</option>
-            <option value="PAUSED" ${f.application_status === "PAUSED" ? "selected" : ""}>Paused</option>
-            <option value="CANCELLED" ${f.application_status === "CANCELLED" ? "selected" : ""}>Cancelled</option>
-            <option value="CLOSED" ${f.application_status === "CLOSED" ? "selected" : ""}>Closed</option>
-            <option value="UNKNOWN" ${f.application_status === "UNKNOWN" ? "selected" : ""}>Unknown</option>
-          </select>
-          <select id="exp-elig" class="select" style="flex:1;">
-            <option value="ALL" ${f.eligibility === "ALL" ? "selected" : ""}>All Eligibility</option>
-            <option value="ELIGIBLE" ${f.eligibility === "ELIGIBLE" ? "selected" : ""}>Eligible</option>
-            <option value="POSSIBLY_ELIGIBLE" ${f.eligibility === "POSSIBLY_ELIGIBLE" ? "selected" : ""}>Possibly Eligible</option>
-            <option value="INSUFFICIENT_INFORMATION" ${f.eligibility === "INSUFFICIENT_INFORMATION" ? "selected" : ""}>Insufficient Info</option>
-            <option value="INELIGIBLE" ${f.eligibility === "INELIGIBLE" ? "selected" : ""}>Ineligible</option>
-          </select>
+
+      <div id="exp-more-filters" class="stack-md ${moreFiltersOpen ? "" : "hidden"}" style="padding-top:12px; border-top:1px solid var(--border-subtle);">
+        <div class="stack-sm">
+          <div class="label-sm-caps">Location, Organization &amp; Sort</div>
+          <div class="grid-4" style="gap:12px;">
+            <div class="field">
+              <label for="exp-country">Country</label>
+              <input type="text" id="exp-country" class="input" placeholder="All countries" value="${f.country === "ALL" ? "" : esc(f.country)}">
+            </div>
+
+            <div class="field">
+              <label for="exp-mode">Work Mode</label>
+              <select id="exp-mode" class="select">
+                <option value="ALL" ${f.work_mode === "ALL" ? "selected" : ""}>All Modes</option>
+                <option value="ON_SITE" ${f.work_mode === "ON_SITE" ? "selected" : ""}>On-site</option>
+                <option value="HYBRID" ${f.work_mode === "HYBRID" ? "selected" : ""}>Hybrid</option>
+                <option value="REMOTE" ${f.work_mode === "REMOTE" ? "selected" : ""}>Remote</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="exp-inst">Organization Type</label>
+              <select id="exp-inst" class="select">
+                <option value="ALL" ${f.institution_type === "ALL" ? "selected" : ""}>All Organizations</option>
+                <option value="IIT" ${f.institution_type === "IIT" ? "selected" : ""}>IITs (23)</option>
+                <option value="NIT" ${f.institution_type === "NIT" ? "selected" : ""}>NITs (31)</option>
+                <option value="IIIT" ${f.institution_type === "IIIT" ? "selected" : ""}>IIITs (26)</option>
+                <option value="GOV_RESEARCH" ${f.institution_type === "GOV_RESEARCH" ? "selected" : ""}>Government Research Orgs</option>
+                <option value="INTERNATIONAL" ${f.institution_type === "INTERNATIONAL" ? "selected" : ""}>International Universities &amp; Labs</option>
+                <option value="COMPANY" ${f.institution_type === "COMPANY" ? "selected" : ""}>Companies</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="exp-sort">Sort Order</label>
+              <select id="exp-sort" class="select">
+                <option value="score" ${f.sort === "score" ? "selected" : ""}>Recommended</option>
+                <option value="relevance" ${f.sort === "relevance" ? "selected" : ""}>Relevance Score</option>
+                <option value="funding" ${f.sort === "funding" ? "selected" : ""}>Funding Score</option>
+                <option value="deadline" ${f.sort === "deadline" ? "selected" : ""}>Nearest Deadline</option>
+                <option value="newest" ${f.sort === "newest" ? "selected" : ""}>Newest</option>
+              </select>
+            </div>
+          </div>
         </div>
-      </div>
-      <div class="field">
-        <label>Verification · Sort Order</label>
-        <div class="row-wrap" style="gap:6px;">
-          <select id="exp-verif" class="select" style="flex:1;">
-            <option value="ALL" ${f.verification === "ALL" ? "selected" : ""}>All Verification</option>
-            <option value="VERIFIED" ${f.verification === "VERIFIED" ? "selected" : ""}>Verified</option>
-            <option value="PARTIALLY_VERIFIED" ${f.verification === "PARTIALLY_VERIFIED" ? "selected" : ""}>Partially Verified</option>
-            <option value="UNVERIFIED" ${f.verification === "UNVERIFIED" ? "selected" : ""}>Unverified</option>
-            <option value="STALE" ${f.verification === "STALE" ? "selected" : ""}>Stale</option>
-            <option value="CONFLICTED" ${f.verification === "CONFLICTED" ? "selected" : ""}>Conflicted</option>
-          </select>
-          <select id="exp-sort" class="select" style="flex:1;">
-            <option value="score" ${f.sort === "score" ? "selected" : ""}>Recommended (Score + Funding)</option>
-            <option value="relevance" ${f.sort === "relevance" ? "selected" : ""}>Relevance Score</option>
-            <option value="funding" ${f.sort === "funding" ? "selected" : ""}>Funding Score</option>
-            <option value="deadline" ${f.sort === "deadline" ? "selected" : ""}>Nearest Deadline</option>
-            <option value="newest" ${f.sort === "newest" ? "selected" : ""}>Newest</option>
-          </select>
+
+        <div class="stack-sm">
+          <div class="label-sm-caps">Status, Eligibility &amp; Verification</div>
+          <div class="grid-4" style="gap:12px;">
+            <div class="field">
+              <label for="exp-status">Application Status</label>
+              <select id="exp-status" class="select">
+                <option value="ALL" ${f.application_status === "ALL" ? "selected" : ""}>All Statuses</option>
+                <option value="OPEN" ${f.application_status === "OPEN" ? "selected" : ""}>Open</option>
+                <option value="UPCOMING" ${f.application_status === "UPCOMING" ? "selected" : ""}>Upcoming</option>
+                <option value="PAUSED" ${f.application_status === "PAUSED" ? "selected" : ""}>Paused</option>
+                <option value="CANCELLED" ${f.application_status === "CANCELLED" ? "selected" : ""}>Cancelled</option>
+                <option value="CLOSED" ${f.application_status === "CLOSED" ? "selected" : ""}>Closed</option>
+                <option value="UNKNOWN" ${f.application_status === "UNKNOWN" ? "selected" : ""}>Unknown</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="exp-elig">Eligibility</label>
+              <select id="exp-elig" class="select">
+                <option value="ALL" ${f.eligibility === "ALL" ? "selected" : ""}>All Eligibility</option>
+                <option value="ELIGIBLE" ${f.eligibility === "ELIGIBLE" ? "selected" : ""}>Eligible</option>
+                <option value="POSSIBLY_ELIGIBLE" ${f.eligibility === "POSSIBLY_ELIGIBLE" ? "selected" : ""}>Possibly Eligible</option>
+                <option value="INSUFFICIENT_INFORMATION" ${f.eligibility === "INSUFFICIENT_INFORMATION" ? "selected" : ""}>Insufficient Info</option>
+                <option value="INELIGIBLE" ${f.eligibility === "INELIGIBLE" ? "selected" : ""}>Ineligible</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="exp-verif">Verification State</label>
+              <select id="exp-verif" class="select">
+                <option value="ALL" ${f.verification === "ALL" ? "selected" : ""}>All Verification</option>
+                <option value="VERIFIED" ${f.verification === "VERIFIED" ? "selected" : ""}>Verified</option>
+                <option value="PARTIALLY_VERIFIED" ${f.verification === "PARTIALLY_VERIFIED" ? "selected" : ""}>Partially Verified</option>
+                <option value="UNVERIFIED" ${f.verification === "UNVERIFIED" ? "selected" : ""}>Unverified</option>
+                <option value="STALE" ${f.verification === "STALE" ? "selected" : ""}>Stale</option>
+                <option value="CONFLICTED" ${f.verification === "CONFLICTED" ? "selected" : ""}>Conflicted</option>
+              </select>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
     <div class="row-between">
-      <span class="body-sm badge-mono" id="exp-count">Loading…</span>
+      <h2 class="heading-sm" id="exp-count" style="margin:0;">Loading…</h2>
     </div>
 
     <div id="exp-list" class="stack-md">${renderLoadingSkeleton(4)}</div>
@@ -211,6 +258,32 @@ export async function renderDashExplorer(root) {
     }
   }
 
+  const moreToggle = root.querySelector("#exp-more-toggle");
+  const morePanel = root.querySelector("#exp-more-filters");
+
+  const updateMoreToggleUi = () => {
+    const activeCount = [
+      f.country && f.country !== "ALL",
+      f.work_mode && f.work_mode !== "ALL",
+      f.institution_type && f.institution_type !== "ALL",
+      f.application_status && f.application_status !== "ALL",
+      f.eligibility && f.eligibility !== "ALL",
+      f.verification && f.verification !== "ALL",
+      f.sort && f.sort !== "score"
+    ].filter(Boolean).length;
+    if (!moreToggle || !morePanel) return;
+    morePanel.classList.toggle("hidden", !moreFiltersOpen);
+    moreToggle.setAttribute("aria-expanded", moreFiltersOpen ? "true" : "false");
+    moreToggle.innerHTML = `<span>${moreFiltersOpen ? "Hide Extra Filters" : "More Filters"}</span>${activeCount > 0 ? `<span class="badge badge-primary">${activeCount}</span>` : ""}`;
+  };
+
+  if (moreToggle) {
+    moreToggle.onclick = () => {
+      moreFiltersOpen = !moreFiltersOpen;
+      updateMoreToggleUi();
+    };
+  }
+
   const sync = () => {
     f.q = root.querySelector("#exp-q").value.trim();
     f.region = root.querySelector("#exp-region").value;
@@ -224,6 +297,7 @@ export async function renderDashExplorer(root) {
     f.eligibility = root.querySelector("#exp-elig").value;
     f.verification = root.querySelector("#exp-verif").value;
     f.sort = root.querySelector("#exp-sort").value;
+    updateMoreToggleUi();
     loadOpps();
   };
 
