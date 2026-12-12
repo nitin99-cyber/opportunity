@@ -266,6 +266,12 @@ CREATE TABLE IF NOT EXISTS application_kits (
   noc_lor_drafts_json TEXT DEFAULT '{}',
   interview_prep_json TEXT DEFAULT '{}',
   roadmap_json TEXT DEFAULT '[]',
+  context_json TEXT DEFAULT '{}',
+  generation_meta_json TEXT DEFAULT '{}',
+  tool_payloads_json TEXT DEFAULT '{}',
+  revisions_json TEXT DEFAULT '[]',
+  edited_sections_json TEXT DEFAULT '[]',
+  generation_status TEXT DEFAULT 'DETERMINISTIC_FALLBACK',
   user_notes TEXT DEFAULT '',
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
