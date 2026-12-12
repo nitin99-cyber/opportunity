@@ -27,5 +27,6 @@ export const ICON = {
   calendar: (c = "") => svg(`<rect x="3.5" y="4.5" width="13" height="12" rx="1.5"/><path d="M7 2.5v3M13 2.5v3M3.5 8.5h13"/>`, c),
   building: (c = "") => svg(`<path d="M3.5 16.5h13M5.5 16.5V5.5l4.5-2 4.5 2v11M8.5 9h1M11.5 9h1M8.5 12h1M11.5 12h1"/>`, c),
   layers: (c = "") => svg(`<polygon points="10 3 17 6.5 10 10 3 6.5 10 3"/><path d="M3 10l7 3.5 7-3.5M3 13.5L10 17l7-3.5"/>`, c),
+  refresh: (c = "") => svg(`<path d="M16 4.5v3.8h-3.8"/><path d="M15.6 11.5A5.8 5.8 0 1114.2 6l1.8 2.3"/>`, c),
   spinner: (c = "") => svg(`<circle cx="10" cy="10" r="7" stroke-opacity="0.22"/><path d="M17 10a7 7 0 00-7-7"/>`, `icon-spin ${c}`)
 };

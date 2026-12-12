@@ -66,24 +66,34 @@
 
 .sidebar-item {
   width: 100%;
+  height: 38px;
+  min-height: 38px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 11px;
+  gap: 9px;
+  padding: 0 11px;
   border-radius: var(--radius);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-muted);
   font-size: 13px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
   text-align: left;
   transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
 }
 
+.nav-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .app-sidebar.collapsed .sidebar-item {
   justify-content: center;
-  padding: 10px;
+  padding: 0;
 }
 
 .sidebar-item:hover {
@@ -100,6 +110,7 @@
 
 .sidebar-badge {
   margin-left: auto;
+  flex-shrink: 0;
   padding: 1px 7px;
   border-radius: var(--radius-full);
   background: var(--surface-med);
@@ -114,7 +125,7 @@
 }
 
 .sidebar-foot {
-  padding: var(--space-3) var(--space-4);
+  padding: var(--space-3);
   border-top: 1px solid var(--border);
   background: var(--surface-low);
 }
@@ -398,6 +409,18 @@
   }
   .studio-shell {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .studio-rail {
+    flex-direction: row;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: var(--space-2);
+  }
+  .studio-nav-btn {
+    white-space: nowrap;
+    flex: 0 0 auto;
+    width: auto;
   }
   .global-cmd-wrap {
     width: 180px;

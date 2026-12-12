@@ -17,7 +17,8 @@ const { parsePdfBuffer, extractProfileFromResume } = require("./lib/resume");
 const { auditAndApplySourceApproval, evaluateSourceAuthenticity } = require("./lib/source-verifier");
 const { refineAndIngestCandidate, upsertOpportunity } = require("./lib/ingestor");
 const { evaluateExternalInternship } = require("./lib/evaluator");
-const { generateApplicationKit, formatKitRow } = require("./lib/kit-generator");
+const { generateApplicationKit, regenerateKitSection, buildDeterministicKit, formatKitRow, syncLegacyColumnsFromPayloads } = require("./lib/kit-generator");
+const { buildPersonalizationContext, detectUnsupportedClaims } = require("./lib/studio-context");
 const { getAiProviderStatus, generateStructuredJson } = require("./lib/ai-provider");
 const { sendOptInNotification, dispatchDeadlineAlerts, isSmtpConfigured } = require("./lib/mailer");
 const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured } = require("./lib/postgres");
@@ -1245,7 +1246,49 @@ app.delete("/api/applications/:id", (req, res) => {
   res.json({ ok: true, deleted: req.params.id });
 });
 
-// Phase 3: Explicit Versioned Application Kit Endpoints (Never auto-sends/submits)
+// Phase 3 & Studio Intelligence: Explicit Versioned Application Kit Endpoints (Never auto-sends/submits)
+app.get("/api/opportunities/:id/studio-context", (req, res) => {
+  try {
+    const hours = req.query.hours_per_day ? Number(req.query.hours_per_day) : undefined;
+    const deadlineOverride = req.query.deadline_override ? String(req.query.deadline_override) : undefined;
+    const ctx = buildPersonalizationContext(db, Number(req.params.id), {
+      constraints: { hours_per_day: hours, deadline_override: deadlineOverride }
+    });
+    res.json({
+      student_summary: {
+        name: ctx.student.name,
+        degree: ctx.student.degree,
+        branch: ctx.student.branch,
+        institution: ctx.student.institution,
+        cgpa: ctx.student.cgpa,
+        projects_count: ctx.student.projects.length,
+        experiences_count: ctx.student.experiences.length,
+        publications_count: ctx.student.publications.length,
+        has_coursework: Boolean(ctx.student.coursework),
+        has_research_interests: Boolean(ctx.student.research_interests),
+        github: ctx.student.portfolio_links?.github || ""
+      },
+      opportunity_summary: {
+        id: ctx.opportunity.id,
+        title: ctx.opportunity.title,
+        organization: ctx.opportunity.organization,
+        department: ctx.opportunity.department,
+        deadline: ctx.opportunity.deadline,
+        verification_status: ctx.opportunity.verification_status,
+        eligibility_status: ctx.match.eligibility?.status,
+        relevance_score: ctx.match.relevance_score,
+        researchers_count: ctx.organization_context.researchers.length,
+        has_confirmed_faculty_vacancy: ctx.organization_context.has_confirmed_faculty_vacancy
+      },
+      constraints: ctx.constraints,
+      quality_checks: ctx.quality_checks,
+      versions: ctx.versions
+    });
+  } catch (err) {
+    res.status(err.message === "Opportunity not found" ? 404 : 400).json({ error: err.message });
+  }
+});
+
 app.get("/api/opportunities/:id/kits", (req, res) => {
   const rows = db.prepare("SELECT * FROM application_kits WHERE opportunity_id=? ORDER BY id DESC").all(Number(req.params.id));
   res.json(rows.map(formatKitRow));
@@ -1256,7 +1299,8 @@ app.post("/api/opportunities/:id/kit", rateLimit(20, 15 * 60 * 1000), async (req
     const kit = await generateApplicationKit(db, Number(req.params.id), {
       actorKey: req.ip || "local",
       userApiKey: req.get("X-User-AI-Key") || "",
-      skipAi: Boolean(req.body && req.body.skipAi)
+      skipAi: Boolean(req.body && req.body.skipAi),
+      constraints: req.body?.constraints || {}
     });
     res.status(201).json(kit);
   } catch (err) {
@@ -1264,11 +1308,164 @@ app.post("/api/opportunities/:id/kit", rateLimit(20, 15 * 60 * 1000), async (req
   }
 });
 
+app.post("/api/kits/:id/regenerate-section", rateLimit(30, 15 * 60 * 1000), async (req, res) => {
+  try {
+    const b = req.body || {};
+    const updated = await regenerateKitSection(db, Number(req.params.id), String(b.section || ""), {
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || "",
+      skipAi: Boolean(b.skipAi),
+      confirmOverwrite: Boolean(b.confirmOverwrite),
+      constraints: b.constraints || {}
+    });
+    res.json(updated);
+  } catch (err) {
+    if (err.code === "EDIT_CONFLICT") {
+      return res.status(409).json({ error: err.message, edit_conflict: true });
+    }
+    res.status(err.message === "Kit not found" ? 404 : 400).json({ error: err.message });
+  }
+});
+
+app.post("/api/kits/:id/restore-revision", (req, res) => {
+  const kitId = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM application_kits WHERE id=?").get(kitId);
+  if (!existing) return res.status(404).json({ error: "Kit not found" });
+
+  const b = req.body || {};
+  const revisions = (() => { try { return JSON.parse(existing.revisions_json || "[]"); } catch { return []; } })();
+  const rev = revisions.find(r => r.id === b.revision_id) || revisions[Number(b.index) || 0];
+  if (!rev || !rev.snapshot) return res.status(404).json({ error: "Revision snapshot not found" });
+
+  const currentPayloads = (() => { try { return JSON.parse(existing.tool_payloads_json || "{}"); } catch { return {}; } })();
+  const nextRevs = [{
+    id: `rev-pre-restore-${Date.now()}`,
+    label: `Before restoring "${rev.label || rev.id}"`,
+    source: "pre-restore",
+    created_at: new Date().toISOString(),
+    snapshot: { ...currentPayloads }
+  }, ...revisions].slice(0, 15);
+
+  const restoredPayloads = { ...currentPayloads, ...rev.snapshot };
+  const ctx = buildPersonalizationContext(db, existing.opportunity_id);
+  const fallback = buildDeterministicKit({
+    profile: ctx.student,
+    projects: ctx.student.projects,
+    experiences: ctx.student.experiences,
+    publications: ctx.student.publications,
+    opp: ctx.opportunity,
+    evidence: ctx.opportunity.evidence,
+    match: ctx.match
+  });
+  const synced = syncLegacyColumnsFromPayloads(restoredPayloads, ctx, fallback);
+
+  db.prepare(`
+    UPDATE application_kits SET
+      brief_json=@brief_json, resume_suggestions_json=@resume_suggestions_json, sop_draft=@sop_draft,
+      project_pitch=@project_pitch, portal_answers_json=@portal_answers_json, outreach_draft=@outreach_draft,
+      checklist_json=@checklist_json, skill_gap_plan_json=@skill_gap_plan_json, resume_diffs_json=@resume_diffs_json,
+      follow_up_drafts_json=@follow_up_drafts_json, noc_lor_drafts_json=@noc_lor_drafts_json,
+      roadmap_json=@roadmap_json, tool_payloads_json=@tool_payloads_json, revisions_json=@revisions_json,
+      updated_at=CURRENT_TIMESTAMP
+    WHERE id=@id
+  `).run({
+    id: kitId,
+    brief_json: JSON.stringify(synced.brief),
+    resume_suggestions_json: JSON.stringify(synced.resumeSuggestions),
+    sop_draft: synced.sopDraft,
+    project_pitch: synced.projectPitch,
+    portal_answers_json: JSON.stringify(synced.portalAnswers),
+    outreach_draft: synced.outreachDraft,
+    checklist_json: JSON.stringify(synced.checklist),
+    skill_gap_plan_json: JSON.stringify(synced.skillGapPlan),
+    resume_diffs_json: JSON.stringify(synced.resumeDiffs),
+    follow_up_drafts_json: JSON.stringify(synced.followUpDrafts),
+    noc_lor_drafts_json: JSON.stringify(synced.nocLorDrafts),
+    roadmap_json: JSON.stringify(synced.roadmap),
+    tool_payloads_json: JSON.stringify(restoredPayloads),
+    revisions_json: JSON.stringify(nextRevs)
+  });
+
+  res.json(formatKitRow(db.prepare("SELECT * FROM application_kits WHERE id=?").get(kitId)));
+});
+
 app.patch("/api/kits/:id", (req, res) => {
   const b = req.body || {};
   const kitId = Number(req.params.id);
   const existing = db.prepare("SELECT * FROM application_kits WHERE id=?").get(kitId);
   if (!existing) return res.status(404).json({ error: "Kit not found" });
+
+  const safeJ = (s, fb) => { try { return s ? JSON.parse(s) : fb; } catch { return fb; } };
+  const payloads = safeJ(existing.tool_payloads_json, {});
+  const meta = safeJ(existing.generation_meta_json, {});
+  const edited = new Set(safeJ(existing.edited_sections_json, []));
+  const revisions = safeJ(existing.revisions_json, []);
+
+  // Optional revision snapshot before applying user edits
+  if (b.save_revision) {
+    revisions.unshift({
+      id: `rev-user-${Date.now()}`,
+      label: b.revision_label || `Manual save (${new Date().toLocaleTimeString()})`,
+      source: "user-save",
+      created_at: new Date().toISOString(),
+      snapshot: safeJ(existing.tool_payloads_json, {})
+    });
+  }
+
+  // Apply structured tool_payloads_patch if supplied
+  if (b.tool_payloads_patch && typeof b.tool_payloads_patch === "object") {
+    for (const [sec, val] of Object.entries(b.tool_payloads_patch)) {
+      if (Array.isArray(val) || typeof val !== "object" || val === null) {
+        payloads[sec] = val;
+      } else {
+        payloads[sec] = { ...(payloads[sec] || {}), ...val };
+      }
+      edited.add(sec);
+      meta[sec] = { ...(meta[sec] || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+    }
+  }
+
+  // Sync legacy patch fields back into tool_payloads as well
+  if (b.sop_draft !== undefined) {
+    payloads.sop = { ...(payloads.sop || {}), full_draft: String(b.sop_draft) };
+    edited.add("sop");
+    meta.sop = { ...(meta.sop || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+  }
+  if (b.project_pitch !== undefined) {
+    payloads.pitch = { ...(payloads.pitch || {}), editable_summary: String(b.project_pitch) };
+    edited.add("pitch");
+    meta.pitch = { ...(meta.pitch || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+  }
+  if (b.outreach_draft !== undefined) {
+    payloads.outreach = { ...(payloads.outreach || {}), detailed_email: String(b.outreach_draft) };
+    edited.add("outreach");
+    meta.outreach = { ...(meta.outreach || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+  }
+  if (b.portal_answers !== undefined) {
+    payloads.questions = b.portal_answers;
+    edited.add("questions");
+    meta.questions = { ...(meta.questions || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+  }
+  if (b.roadmap !== undefined) {
+    payloads.roadmap = b.roadmap;
+    edited.add("roadmap");
+    meta.roadmap = { ...(meta.roadmap || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+  }
+  if (b.checklist !== undefined) {
+    payloads.checklist = b.checklist;
+    edited.add("checklist");
+    meta.checklist = { ...(meta.checklist || {}), status: "USER_EDITED", updated_at: new Date().toISOString() };
+  }
+
+  const ctx = buildPersonalizationContext(db, existing.opportunity_id);
+  const grounding = detectUnsupportedClaims(payloads, ctx);
+  for (const sec of edited) {
+    if (meta[sec]) meta[sec].unsupported_flags = grounding.warnings;
+  }
+
+  const nextSop = b.sop_draft !== undefined ? String(b.sop_draft) : (payloads.sop?.full_draft || existing.sop_draft);
+  const nextPitch = b.project_pitch !== undefined ? String(b.project_pitch) : (payloads.pitch?.editable_summary || existing.project_pitch);
+  const nextOutreach = b.outreach_draft !== undefined ? String(b.outreach_draft) : (payloads.outreach?.detailed_email || existing.outreach_draft);
 
   db.prepare(`
     UPDATE application_kits SET
@@ -1281,21 +1478,29 @@ app.patch("/api/kits/:id", (req, res) => {
       skill_gap_plan_json = @skill_gap_plan_json,
       roadmap_json = @roadmap_json,
       interview_prep_json = @interview_prep_json,
+      tool_payloads_json = @tool_payloads_json,
+      generation_meta_json = @generation_meta_json,
+      edited_sections_json = @edited_sections_json,
+      revisions_json = @revisions_json,
       user_notes = @user_notes,
       status = @status,
       updated_at = CURRENT_TIMESTAMP
     WHERE id = @id
   `).run({
     id: kitId,
-    sop_draft: b.sop_draft !== undefined ? String(b.sop_draft) : existing.sop_draft,
-    project_pitch: b.project_pitch !== undefined ? String(b.project_pitch) : existing.project_pitch,
-    outreach_draft: b.outreach_draft !== undefined ? String(b.outreach_draft) : existing.outreach_draft,
-    portal_answers_json: b.portal_answers !== undefined ? JSON.stringify(b.portal_answers) : existing.portal_answers_json,
+    sop_draft: nextSop,
+    project_pitch: nextPitch,
+    outreach_draft: nextOutreach,
+    portal_answers_json: b.portal_answers !== undefined ? JSON.stringify(b.portal_answers) : JSON.stringify(payloads.questions || safeJ(existing.portal_answers_json, [])),
     resume_suggestions_json: b.resume_suggestions !== undefined ? JSON.stringify(b.resume_suggestions) : existing.resume_suggestions_json,
-    checklist_json: b.checklist !== undefined ? JSON.stringify(b.checklist) : existing.checklist_json,
+    checklist_json: b.checklist !== undefined ? JSON.stringify(b.checklist) : JSON.stringify(payloads.checklist || safeJ(existing.checklist_json, [])),
     skill_gap_plan_json: b.skill_gap_plan !== undefined ? JSON.stringify(b.skill_gap_plan) : existing.skill_gap_plan_json,
-    roadmap_json: b.roadmap !== undefined ? JSON.stringify(b.roadmap) : existing.roadmap_json,
+    roadmap_json: b.roadmap !== undefined ? JSON.stringify(b.roadmap) : JSON.stringify(payloads.roadmap || safeJ(existing.roadmap_json, [])),
     interview_prep_json: b.interview_prep !== undefined ? JSON.stringify(b.interview_prep) : existing.interview_prep_json,
+    tool_payloads_json: JSON.stringify(payloads),
+    generation_meta_json: JSON.stringify(meta),
+    edited_sections_json: JSON.stringify([...edited]),
+    revisions_json: JSON.stringify(revisions.slice(0, 15)),
     user_notes: b.user_notes !== undefined ? String(b.user_notes) : existing.user_notes,
     status: b.status === "REVIEWED" ? "REVIEWED" : (b.status === "DRAFT" ? "DRAFT" : existing.status)
   });
