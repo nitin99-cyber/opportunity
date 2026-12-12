@@ -1024,6 +1024,360 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
     assert.ok(renderYaml.includes("DATABASE_URL"));
     assert.ok(supaSql.includes("CREATE TABLE IF NOT EXISTS application_kits"));
     assert.ok(supaSql.includes("CREATE TABLE IF NOT EXISTS profile_projects"));
+    assert.ok(supaSql.includes("CREATE TABLE IF NOT EXISTS source_snapshots"));
+    assert.ok(supaSql.includes("CREATE TABLE IF NOT EXISTS discovered_urls"));
+  });
+
+  // 23. P0 Dynamic Eligibility, Verification States & Non-Fabricated Season
+  console.log("\n[23] P0 Dynamic Eligibility & Verification States Tests:");
+  test("evaluateEligibility dynamically evaluates degree, branch, year, and country", () => {
+    const ugOpp = {
+      degree_requirements: "B.Tech / B.E. Undergraduate",
+      branch_requirements: "Computer Science, IT",
+      year_requirements: "2nd or 3rd year",
+      cgpa_requirements: "7.5",
+      nationality_restrictions: "Indian nationals only"
+    };
+    assert.strictEqual(evaluateEligibility({ degree: "B.Tech", branch: "CSE", current_year: 3, cgpa: 8.2, country: "India" }, ugOpp).status, "ELIGIBLE");
+    assert.strictEqual(evaluateEligibility({ degree: "M.Tech", branch: "CSE", current_year: 1, cgpa: 8.5, country: "India" }, ugOpp).status, "INELIGIBLE");
+    assert.strictEqual(evaluateEligibility({ degree: "B.Tech", branch: "Mechanical Engineering", current_year: 2, cgpa: 8.5, country: "India" }, ugOpp).status, "INELIGIBLE");
+    assert.strictEqual(evaluateEligibility({ degree: "B.Tech", branch: "CSE", current_year: 1, cgpa: 8.5, country: "India" }, ugOpp).status, "INELIGIBLE");
+    assert.strictEqual(evaluateEligibility({ degree: "B.Tech", branch: "CSE", current_year: 2, cgpa: 8.5, country: "United States" }, ugOpp).status, "INELIGIBLE");
+  });
+
+  test("verifyOpportunity supports UPCOMING, PAUSED, CANCELLED, CONFLICTED, and PARTIALLY_VERIFIED", () => {
+    assert.strictEqual(verifyOpportunity({ title: "Cancelled Programme 2027", application_status: "OPEN" }, 0).application_status, "CANCELLED");
+    assert.strictEqual(verifyOpportunity({ title: "Summer Programme", description: "Intake is temporarily paused until further notice." }, 0).application_status, "PAUSED");
+    assert.strictEqual(verifyOpportunity({ title: "Future Call", application_opens: "2029-01-01", deadline: "2029-02-01", official_url: "https://sfp.iitm.ac.in/", organization: "IIT Madras" }, 2).application_status, "UPCOMING");
+    assert.strictEqual(verifyOpportunity({ title: "Conflict Call", description: "Applications closed", deadline: "2029-02-01", official_url: "https://sfp.iitm.ac.in/", organization: "IIT Madras" }, 2).verification_status, "CONFLICTED");
+    assert.strictEqual(verifyOpportunity({ title: "Generic Portal", organization: "Academic Research Institution", official_url: "https://example.ac.in/", season: "Summer 2027" }, 0).verification_status, "PARTIALLY_VERIFIED");
+  });
+
+  test("extractWithHeuristics does not fabricate Summer 2027 when notice has no year/season", () => {
+    const res = extractWithHeuristics({
+      text: "Applications invited for student research internship in systems and security.",
+      url: "https://www.iitk.ac.in/research",
+      organizationHint: "IIT Kanpur",
+      titleHint: "Click To Recruit"
+    });
+    assert.strictEqual(res.season, "");
+    assert.ok(!res.title.includes("Click To Recruit"));
+  });
+
+  // 24. P1 Stage-Aware Kit Extensions & P2 Researcher Discovery
+  console.log("\n[24] P1 Kit Extensions & P2 Researcher Discovery Tests:");
+  await asyncTest("Kit generates grounded resume_diffs, noc_lor_drafts, follow_up_drafts, and interview_prep", async () => {
+    const { generateApplicationKit } = require("../lib/kit-generator");
+    const firstOpp = testDb.prepare("SELECT id FROM opportunities ORDER BY id ASC LIMIT 1").get();
+    const kit = await generateApplicationKit(testDb, firstOpp.id, { skipAi: true });
+    assert.ok(Array.isArray(kit.resume_diffs) && kit.resume_diffs.length >= 1);
+    assert.ok(kit.resume_diffs.some(d => d.item_title.includes("ZeroTrust Packet Analyzer")));
+    assert.ok(kit.noc_lor_drafts && kit.noc_lor_drafts.noc_email.includes("No Objection Certificate"));
+    assert.ok(kit.noc_lor_drafts.lor_email.includes("Letter of Recommendation"));
+    assert.ok(Array.isArray(kit.follow_up_drafts) && kit.follow_up_drafts.length >= 2);
+    assert.ok(Array.isArray(kit.interview_prep?.technical_questions) && kit.interview_prep.technical_questions.length >= 3);
+    assert.ok(Array.isArray(kit.roadmap) && kit.roadmap.length >= 4);
+  });
+
+  test("extractResearchersFromHtml separates research leads from confirmed vacancies and links orgs", () => {
+    const { extractResearchersFromHtml, upsertDiscoveredResearchers, syncResearcherOpportunityLinks } = require("../lib/researcher-discovery");
+    const html = `
+      <div>
+        <p>Prof. Rajesh Kumar - Associate Professor</p>
+        <p>Research Interests: Intrusion Detection, Network Security</p>
+        <p>Email: rajesh@cse.iitk.ac.in</p>
+      </div>
+      <div>
+        <p>Dr. Ananya Sen - Assistant Professor</p>
+        <p>Applications invited for summer intern in Applied Cryptography</p>
+        <p>Email: ananya@cse.iitk.ac.in</p>
+      </div>
+    `;
+    const leads = extractResearchersFromHtml(html, { url: "https://www.cse.iitk.ac.in/faculty", organization: "IIT Kanpur" });
+    assert.strictEqual(leads.length, 2);
+    assert.strictEqual(leads[0].signal_status, "RESEARCH_LEAD");
+    assert.strictEqual(leads[1].signal_status, "CONFIRMED_OPEN");
+    upsertDiscoveredResearchers(testDb, leads);
+    const linkRes = syncResearcherOpportunityLinks(testDb);
+    assert.ok(linkRes.linksCreated >= 1);
+    const cnt = testDb.prepare("SELECT COUNT(*) AS n FROM researcher_opportunities").get().n;
+    assert.ok(cnt >= 1);
+  });
+
+  // 25. P0 Source Monitoring Snapshot & Material Change Reminder
+  console.log("\n[25] P0 Source Monitoring & Snapshot Diff Reminder Tests:");
+  await asyncTest("SourceFetcher stores snapshots, updates next_check_at, and creates SOURCE_CHANGE reminder", async () => {
+    const dnsPromises = require("dns").promises;
+    const origLookup = dnsPromises.lookup;
+    dnsPromises.lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+
+    const { SourceFetcher } = require("../lib/fetcher");
+    const ins = testDb.prepare(`
+      INSERT INTO sources (name, organization, source_type, url, frequency, status, allowed_domain)
+      VALUES ('IITM Test Monitor', 'IIT Madras', 'INTERNSHIP_PAGE', 'https://www.iitm.ac.in/monitor-test', 'DAILY', 'APPROVED', 'iitm.ac.in')
+    `).run();
+    const srcId = ins.lastInsertRowid;
+
+    const origFetch = global.fetch;
+    let bodyText = "<html><body><main>IIT Madras Summer Fellowship Deadline 2027-02-28 Stipend Rs 6,000</main></body></html>";
+    global.fetch = async () => ({
+      ok: true,
+      status: 200,
+      url: "https://www.iitm.ac.in/monitor-test",
+      headers: new Map([["content-type", "text/html"]]),
+      text: async () => bodyText
+    });
+
+    try {
+      const fetcher = new SourceFetcher(testDb);
+      const r1 = await fetcher.checkSource(srcId);
+      assert.strictEqual(r1.status, "SUCCESS");
+      const srcRow = testDb.prepare("SELECT next_check_at FROM sources WHERE id = ?").get(srcId);
+      assert.ok(srcRow.next_check_at, "next_check_at must be scheduled");
+
+      bodyText = "<html><body><main>IIT Madras Summer Fellowship Deadline 2027-03-20 Stipend Rs 6,000</main></body></html>";
+      const r2 = await fetcher.checkSource(srcId);
+      assert.strictEqual(r2.status, "SUCCESS");
+      assert.strictEqual(r2.diff.change_type, "DEADLINE_CHANGE");
+      assert.strictEqual(r2.diff.needs_review, 1);
+
+      const rem = testDb.prepare("SELECT * FROM reminders WHERE reference_id = ? AND reminder_type = 'SOURCE_CHANGE'").get(srcId);
+      assert.ok(rem, "Material diff should insert SOURCE_CHANGE reminder");
+    } finally {
+      global.fetch = origFetch;
+      dnsPromises.lookup = origLookup;
+    }
+  });
+
+  // 26. Express HTTP Route Integration Tests (Isolated Ephemeral Server)
+  console.log("\n[26] Express HTTP API Integration Tests:");
+  await asyncTest("End-to-end HTTP lifecycle: profile, explorer, dedup, kits, applied gate, researchers", async () => {
+    const fs = require("fs");
+    const httpDbPath = path.join(__dirname, "test-http-radar.db");
+    try { fs.unlinkSync(httpDbPath); } catch {}
+
+    const prevDbEnv = process.env.RADAR_DB_PATH;
+    const prevSchedEnv = process.env.DISABLE_BACKGROUND_SCHEDULER;
+    const prevSupa = process.env.DATABASE_URL;
+    process.env.RADAR_DB_PATH = httpDbPath;
+    process.env.DISABLE_BACKGROUND_SCHEDULER = "true";
+    delete process.env.DATABASE_URL;
+
+    let server;
+    try {
+      delete require.cache[require.resolve("../server")];
+      const { app } = require("../server");
+      server = await new Promise(resolve => {
+        const s = app.listen(0, "127.0.0.1", () => resolve(s));
+      });
+      const base = `http://127.0.0.1:${server.address().port}`;
+
+      const health = await (await fetch(`${base}/api/health`)).json();
+      assert.strictEqual(health.ok, true);
+
+      const v1 = await (await fetch(`${base}/api/v1/health`)).json();
+      assert.strictEqual(v1.ok, true);
+      assert.strictEqual(v1.apiVersion, "1.0");
+
+      const opps = await (await fetch(`${base}/api/opportunities?region=Worldwide&funding=FULLY_FUNDED_PREFERRED&season=Summer+2027`)).json();
+      assert.ok(Array.isArray(opps) && opps.length >= 1);
+      const targetOpp = opps[0];
+
+      // Duplicate POST /api/opportunities deduplicates via canonical_url
+      const post1 = await fetch(`${base}/api/opportunities`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Custom Test Lab", organization: "IIT Madras", official_url: "https://sfp.iitm.ac.in/custom-lab?utm_source=x", season: "Summer 2027" })
+      });
+      assert.strictEqual(post1.status, 201);
+      const post2 = await fetch(`${base}/api/opportunities`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Custom Test Lab", organization: "IIT Madras", official_url: "http://www.sfp.iitm.ac.in/custom-lab/", season: "Summer 2027" })
+      });
+      const post2Json = await post2.json();
+      assert.strictEqual(post2Json.deduplicated, true);
+
+      // Save -> idempotent INTERESTED application
+      await fetch(`${base}/api/opportunities/${targetOpp.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ saved: 1 })
+      });
+      const apps1 = await (await fetch(`${base}/api/applications`)).json();
+      const tracked = apps1.find(a => a.opportunity_id === targetOpp.id);
+      assert.ok(tracked && tracked.status === "INTERESTED");
+
+      // Explicit kit generation & checklist persistence
+      const kitResp = await fetch(`${base}/api/opportunities/${targetOpp.id}/kit`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skipAi: true })
+      });
+      assert.strictEqual(kitResp.status, 201);
+      const kit = await kitResp.json();
+      assert.ok(kit.id && kit.resume_diffs.length >= 1);
+
+      kit.checklist[0].done = true;
+      const patchedKit = await (await fetch(`${base}/api/kits/${kit.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ checklist: kit.checklist, status: "REVIEWED" })
+      })).json();
+      assert.strictEqual(patchedKit.status, "REVIEWED");
+      assert.strictEqual(patchedKit.checklist[0].done, true);
+
+      // APPLIED gate requires user_confirmed_submission
+      const unconfirmedApply = await fetch(`${base}/api/applications/${tracked.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "APPLIED" })
+      });
+      assert.strictEqual(unconfirmedApply.status, 400);
+
+      const confirmedApply = await (await fetch(`${base}/api/applications/${tracked.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "APPLIED", user_confirmed_submission: true })
+      })).json();
+      assert.strictEqual(confirmedApply.status, "APPLIED");
+      assert.ok(confirmedApply.applied_date);
+      assert.strictEqual(confirmedApply.submitted_kit_id, kit.id);
+
+      // Explorer country, eligibility, verification & partial funding filters
+      const countryFiltered = await (await fetch(`${base}/api/opportunities?season=ALL&funding=ALL&country=India`)).json();
+      assert.ok(countryFiltered.length >= 1 && countryFiltered.every(o => (o.country || "").toLowerCase().includes("india")));
+      const eligFiltered = await (await fetch(`${base}/api/opportunities?season=ALL&funding=ALL&eligibility=INELIGIBLE`)).json();
+      assert.ok(eligFiltered.every(o => o.eligibility_status === "INELIGIBLE"));
+
+      // Researcher linking, sync-links & outreach draft
+      const resList = await (await fetch(`${base}/api/researchers`)).json();
+      assert.ok(resList.length >= 1);
+      const syncRes = await (await fetch(`${base}/api/researchers/sync-links`, { method: "POST" })).json();
+      assert.strictEqual(syncRes.ok, true);
+      const patchedKit2 = await (await fetch(`${base}/api/kits/${kit.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          status: "REVIEWED",
+          roadmap: kit.roadmap.map((step, i) => (i === 0 ? { ...step, done: true } : step))
+        })
+      })).json();
+      assert.strictEqual(patchedKit2.status, "REVIEWED");
+      assert.strictEqual(patchedKit2.roadmap[0].done, true);
+
+      const outreach = await (await fetch(`${base}/api/researchers/${resList[0].id}/outreach-draft`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skipAi: true })
+      })).json();
+      assert.strictEqual(outreach.ok, true);
+      assert.ok(outreach.draft.includes("DO NOT SEND AUTOMATICALLY"));
+
+      // Profile update dynamically recalculates eligibility
+      await fetch(`${base}/api/profile`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ degree: "B.Tech", branch: "Civil Engineering", current_year: 1, cgpa: 6.0, country: "United States" })
+      });
+      const recalcOpps = await (await fetch(`${base}/api/opportunities?season=ALL&funding=ALL`)).json();
+      const sfpOpp = recalcOpps.find(o => o.title.includes("Summer Fellowship Programme"));
+      assert.strictEqual(sfpOpp.eligibility_status, "INELIGIBLE");
+    } finally {
+      if (server) await new Promise(r => server.close(r));
+      delete require.cache[require.resolve("../server")];
+      if (prevDbEnv === undefined) delete process.env.RADAR_DB_PATH; else process.env.RADAR_DB_PATH = prevDbEnv;
+      if (prevSchedEnv === undefined) delete process.env.DISABLE_BACKGROUND_SCHEDULER; else process.env.DISABLE_BACKGROUND_SCHEDULER = prevSchedEnv;
+      if (prevSupa !== undefined) process.env.DATABASE_URL = prevSupa;
+      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(httpDbPath + ext); } catch {} }
+    }
+  });
+
+  // 27. Stage 2 Backend Extensions (Roadmap, Interview Prep, Saved Researchers, Ignored/Viewed)
+  console.log("\n[27] UI Redesign Backend Extensions Tests:");
+  await asyncTest("generateApplicationKit returns grounded roadmap and interview_prep without fabricating projects", async () => {
+    const { generateApplicationKit } = require("../lib/kit-generator");
+    const oppRow = testDb.prepare("SELECT id FROM opportunities LIMIT 1").get();
+    const kit = await generateApplicationKit(testDb, oppRow.id, { skipAi: true });
+    assert.ok(Array.isArray(kit.roadmap) && kit.roadmap.length >= 4, "Kit must include multi-step roadmap");
+    assert.ok(kit.roadmap[0].day && kit.roadmap[0].title && kit.roadmap[0].detail && kit.roadmap[0].done === false, "Roadmap item must match Studio schema");
+    assert.ok(kit.interview_prep && kit.interview_prep.organization_briefing, "Kit must include organization_briefing");
+    assert.ok(Array.isArray(kit.interview_prep.technical_questions), "Kit must include interview_prep technical_questions");
+    assert.ok(Array.isArray(kit.interview_prep.research_questions), "Kit must include research_questions");
+    assert.ok(Array.isArray(kit.interview_prep.project_explanation_prompts), "Kit must include project_explanation_prompts");
+    assert.ok(Array.isArray(kit.interview_prep.questions_to_ask), "Kit must include questions_to_ask");
+    assert.ok(Array.isArray(kit.resume_diffs) && kit.resume_diffs.length >= 1, "Kit must include resume_diffs");
+    assert.ok(Array.isArray(kit.follow_up_drafts) && kit.follow_up_drafts.length >= 1, "Kit must include follow_up_drafts");
+    assert.ok(kit.noc_lor_drafts && kit.noc_lor_drafts.noc_email && kit.noc_lor_drafts.lor_email, "Kit must include noc_lor_drafts");
+  });
+
+  test("opportunities support ignored/last_viewed_at and researchers support saved flag", () => {
+    const oppRow = testDb.prepare("SELECT id FROM opportunities LIMIT 1").get();
+    testDb.prepare("UPDATE opportunities SET ignored=1, last_viewed_at='2026-12-12T12:00:00Z' WHERE id=?").run(oppRow.id);
+    const updatedOpp = testDb.prepare("SELECT ignored, last_viewed_at FROM opportunities WHERE id=?").get(oppRow.id);
+    assert.strictEqual(updatedOpp.ignored, 1);
+    assert.strictEqual(updatedOpp.last_viewed_at, "2026-12-12T12:00:00Z");
+
+    const resRow = testDb.prepare("SELECT id FROM researchers LIMIT 1").get();
+    if (resRow) {
+      testDb.prepare("UPDATE researchers SET saved=1 WHERE id=?").run(resRow.id);
+      const updatedRes = testDb.prepare("SELECT saved FROM researchers WHERE id=?").get(resRow.id);
+      assert.strictEqual(updatedRes.saved, 1);
+    }
+  });
+
+  // 28. Multi-Page Modern Resume Parser Regression Tests
+  console.log("\n[28] Multi-Page Numbered-Project Resume Parser Tests:");
+  test("extractResumeWithHeuristics extracts all projects, experiences, research interests, coursework & country from modern multi-section CV", () => {
+    const cvText = `
+NITIN DEEP
+AI Automation | LLM Integration | Backend Development | Software Engineering
+Gorakhpur, Uttar Pradesh, India · +91-9058035440 Email: nitindeep99@gmail.com GitHub: github.com/nitin99-cyber LinkedIn: linkedin.com/in/nitindeep9
+CURRICULUM VITAE
+Professional Summary
+Computer Science undergraduate at Madan Mohan Malaviya University of Technology (MMMUT), interested in building practical AI-powered applications and backend solutions.
+Education
+Madan Mohan Malaviya University of Technology (MMMUT), Gorakhpur
+Bachelor of Technology — Computer Science and Engineering
+Graduation: 2029
+Relevant coursework: Data Structures and Algorithms, Object-Oriented Programming, Database Management Systems, Computer Networks, Software Engineering, and Web Development.
+Experience & Leadership
+Executive Member - Nexsus Technical Club, MMMUT
+2026 – Present · Collaborative technical-club work
+Contributed to the development of the Nexsus technical-club website and associated digital initiatives.
+Technical Team Member — Hack With India (HWI), MMMUT
+2026 – Present
+Contributed to technical activities and project execution.
+SKILLS & COLLABORATIVE WORK
+Technical Skills
+Java, Python, JavaScript, SQL, Node.js, React, Django, PostgreSQL, Supabase, PyPDF2, OCR, Google Gemini API, Groq Cloud API
+01 · Nexsus Builder
+AI-Powered Workflow, Document Processing & Campus Operations Platform
+Overview. Contributed to an AI-enabled workflow platform.
+Key technologies: Google Gemini API, Groq Cloud API, Node.js, PyPDF2, Resend API.
+02. MMMUT NOTICE INTELLIGENCE
+AI-Powered University Notice Processing & Notification System
+Overview. Automated PDF notice intelligence using OCR and LLMs.
+Technology stack: Node.js, OCR, Gemini API, Supabase, REST API.
+GitHub repository github.com/nitin99-cyber/mmmut-notices
+03 · Wi-Fi Auto Login
+Automated Campus Network Authentication for Windows
+Overview. Automated captive portal login with Python and Tkinter.
+GitHub repository github.com/nitin99-cyber/wifilogin
+`;
+    const parsed = extractResumeWithHeuristics(cvText);
+    assert.strictEqual(parsed.name, "NITIN DEEP");
+    assert.strictEqual(parsed.institution, "Madan Mohan Malaviya University of Technology");
+    assert.strictEqual(parsed.country, "India");
+    assert.strictEqual(parsed.graduation_year, 2029);
+    assert.ok(parsed.bio.includes("MMMUT"));
+    assert.ok(parsed.coursework.includes("Data Structures and Algorithms"));
+    assert.ok(parsed.skills.includes("Google Gemini API") && parsed.skills.includes("OCR"));
+    assert.ok(parsed.research_interests.includes("AI Automation") || parsed.research_interests.includes("LLM Integration"));
+    assert.strictEqual(parsed.projects.length, 3);
+    assert.ok(parsed.projects[1].link.includes("github.com/nitin99-cyber/mmmut-notices"));
+    assert.strictEqual(parsed.experiences.length, 2);
+    assert.strictEqual(parsed.experiences[1].organization, "Hack With India (HWI), MMMUT");
   });
 
   console.log("\n==========================================");

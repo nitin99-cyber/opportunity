@@ -1,0 +1,122 @@
+:root {
+  /* Stitch Academic Teal & Editorial Paper Palette */
+  --primary: #005C55;
+  --on-primary: #FFFFFF;
+  --primary-container: #0F766E;
+  --on-primary-container: #A3FAEF;
+
+  --secondary: #466460;
+  --on-secondary: #FFFFFF;
+  --secondary-container: #C5E6E1;
+  --on-secondary-container: #4A6864;
+
+  --tertiary: #7F4025;
+  --on-tertiary: #FFFFFF;
+  --tertiary-container: #9C573A;
+  --on-tertiary-container: #FFE5DB;
+
+  --verified-bg: #D6F8F2;
+  --on-verified: #003733;
+  --warning-bg: #FFEDE7;
+  --on-warning: #552007;
+
+  --error: #BA1A1A;
+  --on-error: #FFFFFF;
+  --error-bg: #FFDAD6;
+  --on-error-text: #93000A;
+
+  --bg: #F7FAF8;
+  --surface: #F7FAF8;
+  --surface-card: #FFFFFF;
+  --surface-low: #F1F4F3;
+  --surface-med: #EBEFED;
+  --surface-high: #E5E9E7;
+  --surface-highest: #E0E3E1;
+
+  --text: #181C1C;
+  --text-muted: #3E4947;
+  --text-subtle: #6E7977;
+
+  --border: #BDC9C6;
+  --border-subtle: #E5E9E7;
+
+  --inverse-surface: #2D3130;
+  --inverse-text: #EEF1F0;
+
+  /* Typography */
+  --font-display: "Modern Antiqua", Georgia, serif;
+  --font-subheading: "Oregano", "Modern Antiqua", cursive;
+  --font-sans: "Clarity City", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Spline Sans Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Spacing (8px base + 4px half-steps) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-12: 48px;
+
+  /* Radii */
+  --radius-sm: 4px;
+  --radius: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 24px;
+  --radius-full: 9999px;
+
+  /* Elevation */
+  --shadow-sm: 0 1px 2px rgba(24, 28, 28, 0.05);
+  --shadow-md: 0 8px 24px -6px rgba(24, 28, 28, 0.08), 0 2px 6px rgba(24, 28, 28, 0.04);
+  --shadow-lg: 0 18px 40px -12px rgba(24, 28, 28, 0.14);
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-in: cubic-bezier(0.3, 0, 1, 1);
+  --dur-fast: 150ms;
+  --dur-enter: 240ms;
+
+  /* Layout */
+  --max-w: 1280px;
+  --sidebar-w: 256px;
+  --sidebar-collapsed-w: 72px;
+  --header-h: 64px;
+}
+
+[data-theme="dark"] {
+  --primary: #80D5CB;
+  --on-primary: #003733;
+  --primary-container: #0F766E;
+  --on-primary-container: #A3FAEF;
+
+  --secondary: #ACCDC8;
+  --on-secondary: #173532;
+  --secondary-container: #304E4B;
+  --on-secondary-container: #9EBFBA;
+
+  --tertiary: #FFB598;
+  --on-tertiary: #552007;
+  --verified-bg: #173532;
+  --on-verified: #A3FAEF;
+  --warning-bg: #3D1D11;
+  --on-warning: #FFB598;
+
+  --bg: #101414;
+  --surface: #101414;
+  --surface-card: #181C1C;
+  --surface-low: #1C2020;
+  --surface-med: #262B2A;
+  --surface-high: #313635;
+  --surface-highest: #363A39;
+
+  --text: #E0E3E1;
+  --text-muted: #BDC9C6;
+  --text-subtle: #889391;
+
+  --border: #3E4947;
+  --border-subtle: #262B2A;
+
+  --inverse-surface: #E0E3E1;
+  --inverse-text: #181C1C;
+}

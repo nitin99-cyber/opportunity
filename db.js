@@ -71,7 +71,7 @@ try {
 }
 
 function initDb(customPath) {
-  const dbPath = customPath || path.join(__dirname, "data", "radar.db");
+  const dbPath = customPath || process.env.RADAR_DB_PATH || path.join(__dirname, "data", "radar.db");
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
   db.pragma("journal_mode = WAL");

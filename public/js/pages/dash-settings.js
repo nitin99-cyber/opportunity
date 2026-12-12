@@ -1,0 +1,205 @@
+import { api } from "../core/api.js";
+import { esc, formatEnum } from "../core/formatters.js";
+import { state, setTheme, refreshDashboardState } from "../core/state.js";
+import { renderDashboardShell, bindDashboardShellEvents } from "../components/dashboard-shell.js";
+import { renderLoadingSkeleton, renderErrorState } from "../components/empty-state.js";
+import { showToast } from "../components/toast.js";
+
+export async function renderDashSettings(root) {
+  root.innerHTML = renderDashboardShell("/dashboard/settings", renderLoadingSkeleton(3));
+  bindDashboardShellEvents(root);
+
+  try {
+    await refreshDashboardState().catch(() => {});
+    const [prof, cfg, sources, stats] = await Promise.all([
+      api("/api/profile"),
+      api("/api/config"),
+      api("/api/sources"),
+      api("/api/discovery/stats")
+    ]);
+
+    const html = `
+      <section class="page-intro animate-reveal">
+        <div class="stack-sm">
+          <span class="kicker">Workspace Configuration</span>
+          <h1 class="heading-lg">Settings &amp; Automation Engine</h1>
+          <p class="body-md">Manage appearance, notification channels, optional session AI keys, monitored institutional sources, and discovery sweeps.</p>
+        </div>
+      </section>
+
+      <div class="grid-2">
+        <article class="card stack-md">
+          <h2 class="heading-sm">Appearance</h2>
+          <p class="body-sm">Restrained light paper theme is the default; switch to dark mode anytime.</p>
+          <div class="tabs-bar">
+            <button type="button" class="tab-chip ${state.theme === "light" ? "active" : ""}" id="set-theme-light">Light Paper</button>
+            <button type="button" class="tab-chip ${state.theme === "dark" ? "active" : ""}" id="set-theme-dark">Dark Mode</button>
+          </div>
+        </article>
+
+        <article class="card stack-md">
+          <h2 class="heading-sm">Notification Preferences</h2>
+          <div class="field">
+            <label>Alert Email (Opt-In Only — Dashboard remains default)</label>
+            <input type="email" class="input" id="set-email" value="${esc(prof.email || "")}" placeholder="student@example.com">
+          </div>
+          <div class="field">
+            <label>Channel</label>
+            <select class="select" id="set-email-optin">
+              <option value="0" ${!prof.email_notifications_enabled ? "selected" : ""}>Dashboard-Only (Default)</option>
+              <option value="1" ${prof.email_notifications_enabled ? "selected" : ""}>Opt-In Email Deadline Alerts</option>
+            </select>
+          </div>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary btn-xs" id="set-save-notif">Save Notification Settings</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="set-test-email">Send Test Alert</button>
+          </div>
+        </article>
+
+        <article class="card stack-md">
+          <h2 class="heading-sm">AI Provider &amp; Session BYOK</h2>
+          <p class="body-sm">Status: <span class="badge badge-neutral badge-mono">${sessionStorage.getItem("opp_radar_byok") ? "BYOK Session Active" : (cfg.hasGeminiKey || cfg.hasGroqKey ? "Server AI Ready" : "Offline Heuristic Mode")}</span></p>
+          <input type="password" class="input" id="set-byok-input" placeholder="Optional Gemini (AIza...), Groq (gsk_...), or OpenRouter key">
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary btn-xs" id="set-save-byok">Use in This Browser Tab</button>
+            ${sessionStorage.getItem("opp_radar_byok") ? `<button type="button" class="btn btn-secondary btn-xs" id="set-clear-byok">Clear Key</button>` : ""}
+          </div>
+        </article>
+
+        <article class="card stack-md">
+          <h2 class="heading-sm">Discovery &amp; Health Automation</h2>
+          <p class="body-sm">${stats.totalRuns} sweeps · ${stats.totalUrls} discovered URLs · ${sources.length} registered portals.</p>
+          <div class="row-wrap">
+            <button type="button" class="btn btn-primary btn-xs" id="set-run-search">Run Search Sweep</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="set-run-rss">Scan RSS</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="set-run-monitor">Monitor Sources</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="set-run-verify">Verify Deadlines</button>
+          </div>
+        </article>
+      </div>
+
+      <section class="card stack-md">
+        <div class="row-between">
+          <div>
+            <h2 class="heading-md">Monitored Source Registry (${sources.length})</h2>
+            <p class="body-sm">Approve, pause, or verify official institutional portals.</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="set-audit-sources">Audit Pending Domains</button>
+        </div>
+        <div class="table-wrap" style="max-height:360px; overflow-y:auto;">
+          <table class="data-table">
+            <thead><tr><th>Portal</th><th>URL</th><th>Status</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${sources.slice(0, 35).map(s => `
+                <tr>
+                  <td>
+                    <strong>${esc(s.name)}</strong>
+                    <div class="body-sm">${esc(s.organization)}</div>
+                    ${s.latest_diff ? `<div class="body-sm" style="margin-top:4px;"><span class="badge ${s.latest_diff.needs_review ? "badge-unverified" : "badge-neutral"}">${esc(formatEnum(s.latest_diff.change_type || "CHANGE"))}${s.latest_diff.needs_review ? " · Review" : ""}</span></div>` : ""}
+                  </td>
+                  <td class="badge-mono" style="font-size:12px; max-width:280px; word-break:break-all;">${esc(s.url)}</td>
+                  <td>
+                    <span class="badge ${s.status === "APPROVED" ? "badge-verified" : "badge-neutral"}">${esc(formatEnum(s.status))}</span>
+                    ${s.consecutive_failures > 0 ? `<div style="margin-top:4px;"><span class="badge badge-ineligible">${s.consecutive_failures} fail${s.consecutive_failures > 1 ? "s" : ""}</span></div>` : ""}
+                  </td>
+                  <td>
+                    <div class="row-wrap">
+                      <button type="button" class="btn btn-secondary btn-xs" data-check-src="${s.id}">Check</button>
+                      ${s.status === "PENDING_REVIEW" ? `<button type="button" class="btn btn-primary btn-xs" data-stat-src="${s.id}" data-next="APPROVED">Approve</button>` : ""}
+                      ${s.status === "APPROVED" ? `<button type="button" class="btn btn-ghost btn-xs" data-stat-src="${s.id}" data-next="PAUSED">Pause</button>` : ""}
+                    </div>
+                  </td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    `;
+
+    root.innerHTML = renderDashboardShell("/dashboard/settings", html);
+    bindDashboardShellEvents(root);
+
+    root.querySelector("#set-theme-light").onclick = () => { setTheme("light"); renderDashSettings(root); };
+    root.querySelector("#set-theme-dark").onclick = () => { setTheme("dark"); renderDashSettings(root); };
+
+    root.querySelector("#set-save-notif").onclick = async () => {
+      await api("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          email: root.querySelector("#set-email").value.trim(),
+          email_notifications_enabled: Number(root.querySelector("#set-email-optin").value)
+        })
+      });
+      showToast("Notification settings saved");
+      renderDashSettings(root);
+    };
+
+    root.querySelector("#set-test-email").onclick = async () => {
+      try {
+        const res = await api("/api/notifications/test-email", { method: "POST" });
+        showToast(res.sent ? "Test alert sent" : `Skipped: ${res.reason || "SMTP not configured"}`);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+
+    root.querySelector("#set-save-byok").onclick = () => {
+      const k = root.querySelector("#set-byok-input").value.trim();
+      if (!k) return showToast("Enter a key first.", "error");
+      sessionStorage.setItem("opp_radar_byok", k);
+      showToast("Session API key activated");
+      renderDashSettings(root);
+    };
+    const clearByok = root.querySelector("#set-clear-byok");
+    if (clearByok) clearByok.onclick = () => {
+      sessionStorage.removeItem("opp_radar_byok");
+      showToast("Cleared session API key");
+      renderDashSettings(root);
+    };
+
+    root.querySelector("#set-run-search").onclick = async () => {
+      showToast("Running internet discovery sweep…");
+      const r = await api("/api/discovery/run", { method: "POST", body: JSON.stringify({ run_type: "SEARCH", autoIngest: true, ingestLimit: 12 }) });
+      showToast(`Sweep finished — ${r.urlsFound} targets (${r.newUrls} new)`);
+      renderDashSettings(root);
+    };
+    root.querySelector("#set-run-rss").onclick = async () => {
+      const r = await api("/api/discovery/run", { method: "POST", body: JSON.stringify({ run_type: "RSS" }) });
+      showToast(`RSS scan finished — ${r.newUrls} new URLs`);
+      renderDashSettings(root);
+    };
+    root.querySelector("#set-run-monitor").onclick = async () => {
+      const r = await api("/api/jobs/run", { method: "POST", body: JSON.stringify({ job_type: "SOURCE_MONITOR" }) });
+      showToast(r.summary || "Monitoring complete");
+      renderDashSettings(root);
+    };
+    root.querySelector("#set-run-verify").onclick = async () => {
+      const r = await api("/api/jobs/run", { method: "POST", body: JSON.stringify({ job_type: "VERIFICATION" }) });
+      showToast(r.summary || "Verification complete");
+      renderDashSettings(root);
+    };
+    root.querySelector("#set-audit-sources").onclick = async () => {
+      const r = await api("/api/sources/ai-audit", { method: "POST" });
+      showToast(`Approved ${r.autoApprovedCount} · Pending ${r.pendingCount}`);
+      renderDashSettings(root);
+    };
+    root.querySelectorAll("[data-check-src]").forEach(btn => {
+      btn.onclick = async () => {
+        const r = await api(`/api/sources/${btn.dataset.checkSrc}/check`, { method: "POST" });
+        showToast(`Check ${r.status} · ${r.newLinksFound} links`);
+        renderDashSettings(root);
+      };
+    });
+    root.querySelectorAll("[data-stat-src]").forEach(btn => {
+      btn.onclick = async () => {
+        await api(`/api/sources/${btn.dataset.statSrc}`, { method: "PATCH", body: JSON.stringify({ status: btn.dataset.next }) });
+        showToast(`Source ${btn.dataset.next}`);
+        renderDashSettings(root);
+      };
+    });
+  } catch (err) {
+    root.innerHTML = renderDashboardShell("/dashboard/settings", renderErrorState(err.message, "set-retry"));
+    bindDashboardShellEvents(root);
+  }
+}

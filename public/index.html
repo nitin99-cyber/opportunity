@@ -3,86 +3,21 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Opportunity Radar — Editorial Research &amp; Internship Index</title>
+  <title>Opportunity Radar — Intelligent Web Automation for Global Opportunities</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400&family=Inter:wght@300;400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="styles.css">
+  <link href="https://fonts.googleapis.com/css2?family=Clarity+City:ital,wght@0,100..900;1,100..900&family=Modern+Antiqua&family=Oregano:ital@0;1&family=Spline+Sans+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/tokens.css">
+  <link rel="stylesheet" href="css/reset.css">
+  <link rel="stylesheet" href="css/typography.css">
+  <link rel="stylesheet" href="css/layout.css">
+  <link rel="stylesheet" href="css/components.css">
+  <link rel="stylesheet" href="css/public.css">
+  <link rel="stylesheet" href="css/dashboard.css">
 </head>
-<body>
-  <div class="site-shell">
-    <!-- Minimalist Top Navigation Bar -->
-    <header class="top-nav" id="top-nav">
-      <div class="nav-inner">
-        <div class="nav-left">
-          <button class="wordmark-btn" onclick="loadPage('frontier')" aria-label="Opportunity Radar Home">
-            <span class="wordmark">OpportunityRadar</span>
-          </button>
-
-          <nav class="nav-links" aria-label="Primary navigation">
-            <button class="nav-link active" data-page="frontier">Explore</button>
-            <button class="nav-link" data-page="opportunities">
-              Opportunities
-              <span class="nav-count" id="nav-opps-badge">—</span>
-            </button>
-            <button class="nav-link" data-page="researchers">Researchers</button>
-            <button class="nav-link" data-page="institutions">Institutions</button>
-            <button class="nav-link" data-page="applications">Pipeline</button>
-            <button class="nav-link" data-page="workspace">Workspace</button>
-          </nav>
-        </div>
-
-        <div class="nav-right">
-          <button class="pill-btn outline sm" data-page="profile" onclick="loadPage('profile')">
-            <span class="live-dot" aria-hidden="true"></span>
-            <span id="nav-profile-label">Profile</span>
-          </button>
-          <button class="pill-btn filled sm" id="nav-sweep-btn" onclick="quickDiscoveryRun()">
-            <span class="btn-icon" id="nav-sweep-icon"></span>
-            <span>Live sweep</span>
-          </button>
-          <button class="mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle navigation" onclick="toggleMobileNav()">
-            <span></span><span></span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Mobile drawer -->
-      <div class="mobile-nav hidden" id="mobile-nav">
-        <button class="mobile-nav-link" data-page="frontier">Explore</button>
-        <button class="mobile-nav-link" data-page="opportunities">Opportunities</button>
-        <button class="mobile-nav-link" data-page="researchers">Researchers</button>
-        <button class="mobile-nav-link" data-page="institutions">Institutions</button>
-        <button class="mobile-nav-link" data-page="applications">Pipeline</button>
-        <button class="mobile-nav-link" data-page="workspace">Workspace</button>
-        <button class="mobile-nav-link" data-page="profile">Profile</button>
-      </div>
-    </header>
-
-    <!-- Main Content Column (1280px centered) -->
-    <main class="page-main" id="content"></main>
-
-    <!-- Compact Single-Band Footer -->
-    <footer class="site-footer">
-      <div class="footer-inner">
-        <div class="footer-left">
-          <span class="wordmark sm">OpportunityRadar</span>
-          <span class="footer-meta">Official institutional index · Verified dates &amp; funding</span>
-        </div>
-        <div class="footer-links">
-          <button class="ghost-link" onclick="loadPage('saved')">Saved</button>
-          <button class="ghost-link" onclick="loadPage('deadlines')">Deadlines <span class="mono-inline" id="footer-rem-count">0</span></button>
-          <button class="ghost-link" onclick="loadPage('sources')">Sources</button>
-          <button class="ghost-link" onclick="loadPage('discovery')">Automation</button>
-          <button class="ghost-link" onclick="quickCheckSources()">Verify health</button>
-        </div>
-      </div>
-    </footer>
-  </div>
-
-  <!-- Quiet Whisper Toast -->
-  <div id="toast" role="status" aria-live="polite"></div>
-
-  <script src="app.js"></script>
+<body class="clarity-city-regular">
+  <div id="app-root"></div>
+  <div id="toast-stack" aria-live="polite"></div>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

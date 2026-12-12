@@ -18,9 +18,12 @@ const { auditAndApplySourceApproval, evaluateSourceAuthenticity } = require("./l
 const { refineAndIngestCandidate, upsertOpportunity } = require("./lib/ingestor");
 const { evaluateExternalInternship } = require("./lib/evaluator");
 const { generateApplicationKit, formatKitRow } = require("./lib/kit-generator");
-const { getAiProviderStatus } = require("./lib/ai-provider");
+const { getAiProviderStatus, generateStructuredJson } = require("./lib/ai-provider");
 const { sendOptInNotification, dispatchDeadlineAlerts, isSmtpConfigured } = require("./lib/mailer");
 const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured } = require("./lib/postgres");
+const { extractResearchersFromHtml, upsertDiscoveredResearchers, syncResearcherOpportunityLinks } = require("./lib/researcher-discovery");
+const { safeFetch } = require("./lib/ssrf");
+const { canonicalizeUrl } = require("./lib/url-utils");
 
 const app = express();
 app.disable("x-powered-by");
@@ -102,6 +105,7 @@ app.use((req, res, next) => {
 // 1. Initialize Schema & Seeds
 setupSchema(db);
 seedDatabase(db);
+try { syncResearcherOpportunityLinks(db); } catch {}
 
 const discovery = new DiscoveryEngine(db);
 const fetcher = new SourceFetcher(db);
@@ -123,18 +127,48 @@ app.use(express.static(path.join(__dirname, "public")));
 const all = sql => db.prepare(sql).all();
 const one = sql => db.prepare(sql).get();
 
-// Helper to attach match score to opportunities
+// Helper to attach match score to opportunities (bulk-loaded to avoid N+1 queries)
 function attachMatchScores(opps) {
+  if (!opps || opps.length === 0) return [];
   const baseProfile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
   const projects = db.prepare("SELECT title, tech_stack, description FROM profile_projects WHERE profile_id=1").all();
   const profile = { ...baseProfile, projects };
 
+  const fundingMap = new Map();
+  for (const row of db.prepare("SELECT * FROM opportunity_funding").all()) {
+    if (!fundingMap.has(row.opportunity_id)) fundingMap.set(row.opportunity_id, []);
+    fundingMap.get(row.opportunity_id).push(row);
+  }
+
+  const evidenceMap = new Map();
+  for (const row of db.prepare("SELECT opportunity_id, field_name, snippet, source_url FROM opportunity_evidence").all()) {
+    if (!evidenceMap.has(row.opportunity_id)) evidenceMap.set(row.opportunity_id, []);
+    evidenceMap.get(row.opportunity_id).push({ field_name: row.field_name, snippet: row.snippet, source_url: row.source_url });
+  }
+
+  const appMap = new Map();
+  for (const row of db.prepare("SELECT id, opportunity_id, status, applied_date, follow_up_date, notes, submitted_kit_id FROM applications").all()) {
+    appMap.set(row.opportunity_id, row);
+  }
+
+  const linkedResMap = new Map();
+  for (const row of db.prepare(`
+    SELECT ro.opportunity_id, ro.relationship_type, ro.evidence_snippet,
+           r.id, r.name, r.organization, r.department, r.designation, r.research_areas, r.email, r.profile_url, r.signal_status
+    FROM researcher_opportunities ro
+    JOIN researchers r ON ro.researcher_id = r.id
+  `).all()) {
+    if (!linkedResMap.has(row.opportunity_id)) linkedResMap.set(row.opportunity_id, []);
+    linkedResMap.get(row.opportunity_id).push(row);
+  }
+
   return opps.map(opp => {
-    const fundingRows = db.prepare("SELECT * FROM opportunity_funding WHERE opportunity_id=?").all(opp.id);
+    const fundingRows = fundingMap.get(opp.id) || [];
     const oppWithFunding = { ...opp, funding_components: fundingRows };
     const match = calculateMatchScore(profile, oppWithFunding);
-    const evidence = db.prepare("SELECT field_name, snippet, source_url FROM opportunity_evidence WHERE opportunity_id=?").all(opp.id);
-    const appTrack = db.prepare("SELECT id, status, applied_date, follow_up_date, notes FROM applications WHERE opportunity_id=?").get(opp.id);
+    const evidence = evidenceMap.get(opp.id) || [];
+    const appTrack = appMap.get(opp.id) || null;
+    const linkedResearchers = linkedResMap.get(opp.id) || [];
     return {
       ...opp,
       funding_components: fundingRows,
@@ -155,7 +189,8 @@ function attachMatchScores(opps) {
       match_breakdown: match.breakdown,
       match_factors: match.factors,
       evidence,
-      application: appTrack || null
+      application: appTrack,
+      linked_researchers: linkedResearchers
     };
   });
 }
@@ -221,22 +256,38 @@ app.get("/api/dashboard", (_, res) => {
 
 // 2. Opportunities (PRD Section 6 FR-05, FR-06, FR-07, FR-08 & Updated Plan)
 app.get("/api/opportunities", (req, res) => {
+  const isPublic = req.query.public === "1";
   let opps = all("SELECT * FROM opportunities ORDER BY id DESC");
   opps = attachMatchScores(opps);
 
   const q = String(req.query.q || "").trim().toLowerCase();
   const region = String(req.query.region || "").trim();
+  const country = String(req.query.country || "").trim();
   const workMode = String(req.query.work_mode || "").trim().toUpperCase();
   const season = String(req.query.season || "").trim();
   const category = String(req.query.category || "").trim();
   const funding = String(req.query.funding || "").trim();
   const eligibility = String(req.query.eligibility || "").trim();
   const verification = String(req.query.verification || "").trim();
+  const appStatus = String(req.query.application_status || "").trim().toUpperCase();
   const organization = String(req.query.organization || "").trim();
   const institutionType = String(req.query.institution_type || "").trim().toUpperCase();
   const savedOnly = req.query.saved === "1";
+  const ignoredOnly = req.query.ignored === "1";
+  const includeIgnored = req.query.include_ignored === "1";
+  const viewedOnly = req.query.viewed === "1";
   const minScore = Number(req.query.min_score) || 0;
-  const sort = String(req.query.sort || "score");
+  const sort = String(req.query.sort || (isPublic ? "newest" : "score"));
+
+  if (!isPublic && !includeIgnored && !ignoredOnly) {
+    opps = opps.filter(o => !o.ignored);
+  }
+  if (ignoredOnly) {
+    opps = opps.filter(o => Number(o.ignored) === 1);
+  }
+  if (viewedOnly) {
+    opps = opps.filter(o => Boolean(o.last_viewed_at));
+  }
 
   // 1. Text search across all relevant fields
   if (q) {
@@ -246,7 +297,7 @@ app.get("/api/opportunities", (req, res) => {
     );
   }
 
-  // 2. Region Filter (Worldwide = All)
+  // 2. Region & Country Filter (Worldwide = All)
   if (region && region !== "Worldwide" && region !== "ALL" && region !== "All") {
     opps = opps.filter(o => {
       const r = (o.region || "").toLowerCase();
@@ -255,6 +306,10 @@ app.get("/api/opportunities", (req, res) => {
       if (target === "india") return r === "india" || c === "india";
       return r === target || c === target;
     });
+  }
+  if (country && country !== "ALL") {
+    const cTarget = country.toLowerCase();
+    opps = opps.filter(o => (o.country || "").toLowerCase().includes(cTarget));
   }
 
   // 3. Work Mode Filter (All = All)
@@ -278,6 +333,8 @@ app.get("/api/opportunities", (req, res) => {
       opps = opps.filter(o => o.funding_classification === "FULLY_FUNDED");
     } else if (funding === "SUBSTANTIALLY_FUNDED") {
       opps = opps.filter(o => ["FULLY_FUNDED", "SUBSTANTIALLY_FUNDED"].includes(o.funding_classification));
+    } else if (["PARTIALLY_FUNDED", "STIPEND_ONLY", "UNFUNDED", "UNKNOWN"].includes(funding)) {
+      opps = opps.filter(o => o.funding_classification === funding);
     } else if (funding === "PAID") {
       opps = opps.filter(o => o.funding === "PAID" || o.funding === "FUNDED");
     }
@@ -289,9 +346,12 @@ app.get("/api/opportunities", (req, res) => {
     opps = opps.filter(o => o.eligibility_status === eligibility);
   }
 
-  // 8. Verification Filter
+  // 8. Verification & Application Status Filters
   if (verification && verification !== "ALL") {
     opps = opps.filter(o => o.verification_status === verification);
+  }
+  if (appStatus && appStatus !== "ALL") {
+    opps = opps.filter(o => (o.application_status || "OPEN").toUpperCase() === appStatus);
   }
 
   // 9. Organization Filter
@@ -355,6 +415,48 @@ app.get("/api/opportunities", (req, res) => {
     opps.sort((a, b) => b.id - a.id);
   }
 
+  if (isPublic) {
+    const publicOpps = opps.map(o => ({
+      id: o.id,
+      title: o.title,
+      organization: o.organization,
+      institution_type: o.institution_type,
+      department: o.department,
+      laboratory: o.laboratory,
+      category: o.category,
+      location: o.location,
+      country: o.country,
+      region: o.region,
+      work_mode: o.work_mode,
+      season: o.season,
+      is_international: o.is_international,
+      funding: o.funding,
+      funding_classification: o.funding_classification,
+      funding_score: o.funding_score,
+      stipend_amount: o.stipend_amount,
+      duration: o.duration,
+      deadline: o.deadline,
+      is_predicted_date: o.is_predicted_date,
+      official_url: o.official_url,
+      application_url: o.application_url,
+      description: o.description,
+      eligibility: o.eligibility,
+      degree_requirements: o.degree_requirements,
+      branch_requirements: o.branch_requirements,
+      year_requirements: o.year_requirements,
+      cgpa_requirements: o.cgpa_requirements,
+      skills_required: o.skills_required,
+      nationality_restrictions: o.nationality_restrictions,
+      language_requirements: o.language_requirements,
+      visa_support: o.visa_support,
+      application_status: o.application_status,
+      verification_status: o.verification_status,
+      funding_components: o.funding_components,
+      evidence: o.evidence
+    }));
+    return res.json(publicOpps);
+  }
+
   res.json(opps);
 });
 
@@ -371,11 +473,24 @@ app.post("/api/opportunities", (req, res) => {
     return res.status(400).json({ error: "Title and organization are required" });
   }
 
+  // Deduplicate by canonical_url or exact (organization, title) unless explicitly disabled
+  const canon = canonicalizeUrl(b.official_url || b.source_url || b.application_url);
+  if (b.deduplicate !== false) {
+    const dup = (canon ? db.prepare("SELECT id FROM opportunities WHERE canonical_url = ?").get(canon) : null)
+      || db.prepare("SELECT id FROM opportunities WHERE LOWER(organization)=LOWER(?) AND LOWER(title)=LOWER(?)").get(b.organization, b.title);
+    if (dup) {
+      const saved = upsertOpportunity(db, { ...b, canonical_url: canon });
+      const row = db.prepare("SELECT * FROM opportunities WHERE id=?").get(saved.opportunity_id);
+      const [scored] = attachMatchScores([row]);
+      return res.status(200).json({ ...scored, deduplicated: true });
+    }
+  }
+
   const ver = verifyOpportunity(b, 0);
 
   const r = db.prepare(`
     INSERT INTO opportunities (
-      title, organization, department, laboratory, category, location, country, region,
+      title, organization, canonical_url, department, laboratory, category, location, country, region,
       work_mode, season, is_international, funding, funding_classification, funding_score,
       stipend_amount, duration, deadline, is_predicted_date, official_url, application_url,
       application_procedure, description, eligibility, degree_requirements, branch_requirements,
@@ -383,7 +498,7 @@ app.post("/api/opportunities", (req, res) => {
       language_requirements, visa_support, application_status, verification_status,
       confidence_score, source_url
     ) VALUES (
-      @title, @organization, @department, @laboratory, @category, @location, @country, @region,
+      @title, @organization, @canonical_url, @department, @laboratory, @category, @location, @country, @region,
       @work_mode, @season, @is_international, @funding, @funding_classification, @funding_score,
       @stipend_amount, @duration, @deadline, @is_predicted_date, @official_url, @application_url,
       @application_procedure, @description, @eligibility, @degree_requirements, @branch_requirements,
@@ -394,6 +509,7 @@ app.post("/api/opportunities", (req, res) => {
   `).run({
     title: b.title,
     organization: b.organization,
+    canonical_url: canon,
     department: b.department || "",
     laboratory: b.laboratory || "",
     category: b.category || "RESEARCH_INTERNSHIP",
@@ -401,7 +517,7 @@ app.post("/api/opportunities", (req, res) => {
     country: b.country || "India",
     region: b.region || "India",
     work_mode: b.work_mode || "ON_SITE",
-    season: b.season || "Summer 2027",
+    season: b.season || "",
     is_international: b.is_international ? 1 : 0,
     funding: b.funding || "UNKNOWN",
     funding_classification: b.funding_classification || "UNKNOWN",
@@ -450,7 +566,7 @@ app.post("/api/opportunities", (req, res) => {
 app.patch("/api/opportunities/:id", (req, res) => {
   const b = req.body || {};
   const allowed = [
-    "saved", "application_status", "verification_status", "deadline", "funding",
+    "saved", "ignored", "last_viewed_at", "application_status", "verification_status", "deadline", "funding",
     "funding_classification", "funding_score", "stipend_amount", "title", "department",
     "description", "eligibility", "work_mode", "season", "region", "country",
     "is_predicted_date", "nationality_restrictions", "language_requirements", "visa_support"
@@ -573,7 +689,7 @@ app.post("/api/researchers/:id/link-opportunity", (req, res) => {
 
 app.patch("/api/researchers/:id", (req, res) => {
   const b = req.body || {};
-  const allowed = ["name", "organization", "department", "designation", "research_areas", "profile_url", "lab_url", "email", "signal_status", "recruitment_evidence", "notes"];
+  const allowed = ["name", "organization", "department", "designation", "research_areas", "profile_url", "lab_url", "email", "signal_status", "recruitment_evidence", "notes", "saved"];
   const keys = allowed.filter(k => b[k] !== undefined);
   if (!keys.length) return res.status(400).json({ error: "No supported fields" });
 
@@ -582,6 +698,114 @@ app.patch("/api/researchers/:id", (req, res) => {
   if (!result.changes) return res.status(404).json({ error: "Researcher not found" });
 
   res.json(db.prepare("SELECT * FROM researchers WHERE id=?").get(Number(req.params.id)));
+});
+
+// Phase 6 / P2: Automated Researcher Discovery & Linking
+app.post("/api/researchers/sync-links", (_, res) => {
+  const result = syncResearcherOpportunityLinks(db);
+  res.json({ ok: true, ...result });
+});
+
+app.post("/api/researchers/discover", rateLimit(10, 15 * 60 * 1000), async (req, res) => {
+  const b = req.body || {};
+  try {
+    let sourcesScanned = 0;
+    let totalCreated = 0;
+    let totalUpdated = 0;
+
+    if (b.url) {
+      const resp = await safeFetch(b.url, { timeoutMs: 10000 });
+      if (resp.ok && resp.text) {
+        const leads = extractResearchersFromHtml(resp.text, {
+          url: b.url,
+          organization: b.organization || "Academic Research Institution",
+          department: b.department || ""
+        });
+        const r = upsertDiscoveredResearchers(db, leads);
+        totalCreated += r.created;
+        totalUpdated += r.updated;
+        sourcesScanned = 1;
+      }
+    } else {
+      const dirSources = db.prepare(`
+        SELECT * FROM sources
+        WHERE status = 'APPROVED' AND source_type IN ('FACULTY_DIRECTORY', 'LAB_PAGE', 'DEPARTMENT_PAGE')
+        LIMIT 12
+      `).all();
+      for (const src of dirSources) {
+        try {
+          const resp = await safeFetch(src.url, {
+            timeoutMs: 9000,
+            allowedDomains: src.allowed_domain ? [src.allowed_domain] : null
+          });
+          if (resp.ok && resp.text) {
+            const leads = extractResearchersFromHtml(resp.text, { url: src.url, organization: src.organization });
+            const r = upsertDiscoveredResearchers(db, leads);
+            totalCreated += r.created;
+            totalUpdated += r.updated;
+            sourcesScanned++;
+          }
+        } catch {}
+      }
+    }
+
+    const linkRes = syncResearcherOpportunityLinks(db);
+    res.json({ ok: true, sourcesScanned, created: totalCreated, updated: totalUpdated, linksCreated: linkRes.linksCreated });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Grounded cold-outreach draft for a specific researcher (manual review only; never auto-sends)
+app.post("/api/researchers/:id/outreach-draft", rateLimit(20, 15 * 60 * 1000), async (req, res) => {
+  const r = db.prepare("SELECT * FROM researchers WHERE id=?").get(Number(req.params.id));
+  if (!r) return res.status(404).json({ error: "Researcher not found" });
+
+  const profile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  const projects = db.prepare("SELECT title, tech_stack, description FROM profile_projects WHERE profile_id=1 ORDER BY id DESC LIMIT 3").all();
+  const projText = projects.length
+    ? projects.map(p => `${p.title}${p.tech_stack ? ` (${p.tech_stack})` : ""}`).join("; ")
+    : "[Add a real project in My Profile before sending]";
+
+  let draft = `[DRAFT — DO NOT SEND AUTOMATICALLY · REVIEW & COPY TO EMAIL CLIENT]
+Subject: Undergraduate Research Internship Inquiry (${r.research_areas ? r.research_areas.split(",")[0].trim() : "Research"}) — ${profile.name || "Applicant"}
+
+Dear ${r.name},
+
+I am ${profile.name || "an undergraduate student"}, currently in Year ${profile.current_year || 2} of ${profile.degree || "B.Tech"} (${profile.branch || "CSE"}) at ${profile.institution || "my university"}${profile.cgpa ? ` (CGPA: ${profile.cgpa}/10)` : ""}.
+
+I am writing regarding potential ${profile.target_season || "Summer 2027"} undergraduate research opportunities in your group at ${r.organization}${r.research_areas ? ` focusing on ${r.research_areas}` : ""}. My hands-on background includes ${profile.skills || "core computing"}, including work on ${projText}.
+
+[USER ACTION REQUIRED: Mention 1 specific paper or project from ${r.lab_url || r.profile_url || "the lab's official webpage"} that you have personally read.]
+
+My CV is attached for your consideration. Thank you for your time.
+Sincerely,
+${profile.name || "Applicant"}`;
+
+  let providerModel = "deterministic-template";
+  if (!req.body?.skipAi) {
+    try {
+      const ai = await generateStructuredJson({
+        prompt: `Draft a concise, respectful 140-word undergraduate cold outreach email to ${r.name} (${r.organization}, research areas: ${r.research_areas}). Use ONLY facts below. Never claim the student read a specific paper—leave a [USER ACTION] bracket for that. Return JSON: {"subject": "...", "body": "..."}. Student: ${profile.name}, ${profile.degree} ${profile.branch}, ${profile.institution}, CGPA ${profile.cgpa}, Skills: ${profile.skills}, Projects: ${JSON.stringify(projects)}.`,
+        db,
+        actorKey: req.ip || "researcher-outreach",
+        userApiKey: req.get("X-User-AI-Key") || "",
+        timeoutMs: 5500
+      });
+      if (ai.ok && ai.data && ai.data.body) {
+        draft = `[DRAFT — DO NOT SEND AUTOMATICALLY · REVIEW & COPY TO EMAIL CLIENT]\nSubject: ${ai.data.subject || `Research Inquiry — ${profile.name}`}\n\n${ai.data.body}`;
+        providerModel = `${ai.provider}/${ai.model}`;
+      }
+    } catch {}
+  }
+
+  res.json({
+    ok: true,
+    researcher_id: r.id,
+    email: r.email || "",
+    provider_model: providerModel,
+    draft
+  });
 });
 
 // 4. Institutions Directory (PRD Section 3.2 & Section 10.4)
@@ -608,10 +832,15 @@ app.get("/api/organizations", (_, res) => {
 // 5. Source Registry (PRD Section 6 FR-02 & Section 10.5)
 app.get("/api/sources", (req, res) => {
   const where = req.query.status ? "WHERE status=?" : "";
-  const rows = req.query.status 
-    ? db.prepare(`SELECT * FROM sources ${where} ORDER BY organization, name`).all(String(req.query.status)) 
+  const rows = req.query.status
+    ? db.prepare(`SELECT * FROM sources ${where} ORDER BY organization, name`).all(String(req.query.status))
     : all("SELECT * FROM sources ORDER BY organization, name");
-  res.json(rows);
+
+  const snapMap = new Map();
+  for (const s of db.prepare("SELECT source_id, change_type, diff_summary, needs_review, created_at FROM source_snapshots ORDER BY id DESC").all()) {
+    if (!snapMap.has(s.source_id)) snapMap.set(s.source_id, s);
+  }
+  res.json(rows.map(r => ({ ...r, latest_diff: snapMap.get(r.id) || null })));
 });
 
 app.post("/api/sources", async (req, res) => {
@@ -644,7 +873,10 @@ app.post("/api/sources", async (req, res) => {
     const newSource = db.prepare("SELECT * FROM sources WHERE id=?").get(r.lastInsertRowid);
     
     // Evaluate authenticity with AI (Auto-approve if > 85%, otherwise PENDING_REVIEW)
-    const auditRes = await auditAndApplySourceApproval(newSource, db);
+    const auditRes = await auditAndApplySourceApproval(newSource, db, {
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || ""
+    });
     const finalized = db.prepare("SELECT * FROM sources WHERE id=?").get(r.lastInsertRowid);
 
     res.status(201).json({
@@ -658,7 +890,7 @@ app.post("/api/sources", async (req, res) => {
 });
 
 // AI Source Authenticity Verification & Auto-Approval (Batch Audit)
-app.post("/api/sources/ai-audit", async (req, res) => {
+app.post("/api/sources/ai-audit", rateLimit(10, 15 * 60 * 1000), async (req, res) => {
   try {
     const sourcesToAudit = all("SELECT * FROM sources WHERE status = 'PENDING_REVIEW' OR status IS NULL");
     let autoApprovedCount = 0;
@@ -666,7 +898,10 @@ app.post("/api/sources/ai-audit", async (req, res) => {
     const results = [];
 
     for (const source of sourcesToAudit) {
-      const outcome = await auditAndApplySourceApproval(source, db);
+      const outcome = await auditAndApplySourceApproval(source, db, {
+        actorKey: req.ip || "local",
+        userApiKey: req.get("X-User-AI-Key") || ""
+      });
       if (outcome.auto_approved) {
         autoApprovedCount++;
       } else {
@@ -689,12 +924,15 @@ app.post("/api/sources/ai-audit", async (req, res) => {
 });
 
 // Single Source AI Authenticity Check & Auto-Approval
-app.post("/api/sources/:id/ai-verify", async (req, res) => {
+app.post("/api/sources/:id/ai-verify", rateLimit(25, 15 * 60 * 1000), async (req, res) => {
   const source = db.prepare("SELECT * FROM sources WHERE id=?").get(Number(req.params.id));
   if (!source) return res.status(404).json({ error: "Source not found" });
 
   try {
-    const auditResult = await auditAndApplySourceApproval(source, db);
+    const auditResult = await auditAndApplySourceApproval(source, db, {
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || ""
+    });
     const updated = db.prepare("SELECT * FROM sources WHERE id=?").get(Number(req.params.id));
     res.json({
       ok: true,
@@ -759,7 +997,7 @@ app.get("/api/discovery/urls", (req, res) => {
   res.json(rows);
 });
 
-app.post("/api/discovery/run", async (req, res) => {
+app.post("/api/discovery/run", rateLimit(10, 15 * 60 * 1000), async (req, res) => {
   const { run_type, query, specs, autoIngest, ingestLimit, allowAggregators, useGeminiGrounding } = req.body || {};
   try {
     const runResult = await discovery.runDiscovery(run_type || "SEARCH", query || null, {
@@ -767,7 +1005,9 @@ app.post("/api/discovery/run", async (req, res) => {
       autoIngest: autoIngest !== false,
       ingestLimit: Number(ingestLimit) || 15,
       allowAggregators: Boolean(allowAggregators),
-      useGeminiGrounding: Boolean(useGeminiGrounding)
+      useGeminiGrounding: Boolean(useGeminiGrounding),
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || ""
     });
     res.json(runResult);
   } catch (err) {
@@ -775,7 +1015,7 @@ app.post("/api/discovery/run", async (req, res) => {
   }
 });
 
-app.post("/api/discovery/ingest", async (req, res) => {
+app.post("/api/discovery/ingest", rateLimit(15, 15 * 60 * 1000), async (req, res) => {
   const { limit, allowAggregators } = req.body || {};
   try {
     const result = await discovery.processDiscoveryQueue({
@@ -788,7 +1028,7 @@ app.post("/api/discovery/ingest", async (req, res) => {
   }
 });
 
-app.post("/api/discovery/urls/:id/ingest", async (req, res) => {
+app.post("/api/discovery/urls/:id/ingest", rateLimit(30, 15 * 60 * 1000), async (req, res) => {
   const row = db.prepare("SELECT * FROM discovered_urls WHERE id=?").get(Number(req.params.id));
   if (!row) return res.status(404).json({ error: "Discovered URL not found" });
   try {
@@ -880,16 +1120,35 @@ app.post("/api/applications", (req, res) => {
     ? (b.applied_date || new Date().toISOString().split("T")[0])
     : null;
 
+  let submittedKitId = null;
+  let submittedSnap = "{}";
+  if (targetStatus === "APPLIED") {
+    const latestKit = db.prepare("SELECT * FROM application_kits WHERE opportunity_id=? ORDER BY id DESC LIMIT 1").get(oppId);
+    if (latestKit) {
+      submittedKitId = latestKit.id;
+      submittedSnap = JSON.stringify({
+        kit_id: latestKit.id,
+        template_version: latestKit.template_version,
+        provider_model: latestKit.provider_model,
+        sop_draft: latestKit.sop_draft,
+        outreach_draft: latestKit.outreach_draft,
+        captured_at: new Date().toISOString()
+      });
+    }
+  }
+
   const r = db.prepare(`
-    INSERT INTO applications (opportunity_id, status, applied_date, follow_up_date, notes, portal_login_info)
-    VALUES (@opportunity_id, @status, @applied_date, @follow_up_date, @notes, @portal_login_info)
+    INSERT INTO applications (opportunity_id, status, applied_date, follow_up_date, notes, portal_login_info, submitted_kit_id, submitted_snapshot_json)
+    VALUES (@opportunity_id, @status, @applied_date, @follow_up_date, @notes, @portal_login_info, @submitted_kit_id, @submitted_snapshot_json)
   `).run({
     opportunity_id: oppId,
     status: targetStatus,
     applied_date: appliedDate,
     follow_up_date: b.follow_up_date || null,
     notes: b.notes || "",
-    portal_login_info: b.portal_login_info || ""
+    portal_login_info: b.portal_login_info || "",
+    submitted_kit_id: submittedKitId,
+    submitted_snapshot_json: submittedSnap
   });
 
   db.prepare(`
@@ -939,6 +1198,20 @@ app.patch("/api/applications/:id", (req, res) => {
       patchData.follow_up_date = followDate;
       if (!keys.includes("follow_up_date")) keys.push("follow_up_date");
     }
+    const latestKit = db.prepare("SELECT * FROM application_kits WHERE opportunity_id=? ORDER BY id DESC LIMIT 1").get(existing.opportunity_id);
+    if (latestKit) {
+      patchData.submitted_kit_id = latestKit.id;
+      patchData.submitted_snapshot_json = JSON.stringify({
+        kit_id: latestKit.id,
+        template_version: latestKit.template_version,
+        provider_model: latestKit.provider_model,
+        sop_draft: latestKit.sop_draft,
+        outreach_draft: latestKit.outreach_draft,
+        captured_at: new Date().toISOString()
+      });
+      if (!keys.includes("submitted_kit_id")) keys.push("submitted_kit_id");
+      if (!keys.includes("submitted_snapshot_json")) keys.push("submitted_snapshot_json");
+    }
   }
 
   const sets = keys.map(k => `${k}=@${k}`).join(", ") + ", updated_at=CURRENT_TIMESTAMP";
@@ -978,7 +1251,7 @@ app.get("/api/opportunities/:id/kits", (req, res) => {
   res.json(rows.map(formatKitRow));
 });
 
-app.post("/api/opportunities/:id/kit", async (req, res) => {
+app.post("/api/opportunities/:id/kit", rateLimit(20, 15 * 60 * 1000), async (req, res) => {
   try {
     const kit = await generateApplicationKit(db, Number(req.params.id), {
       actorKey: req.ip || "local",
@@ -1002,7 +1275,12 @@ app.patch("/api/kits/:id", (req, res) => {
       sop_draft = @sop_draft,
       project_pitch = @project_pitch,
       outreach_draft = @outreach_draft,
+      portal_answers_json = @portal_answers_json,
+      resume_suggestions_json = @resume_suggestions_json,
       checklist_json = @checklist_json,
+      skill_gap_plan_json = @skill_gap_plan_json,
+      roadmap_json = @roadmap_json,
+      interview_prep_json = @interview_prep_json,
       user_notes = @user_notes,
       status = @status,
       updated_at = CURRENT_TIMESTAMP
@@ -1012,7 +1290,12 @@ app.patch("/api/kits/:id", (req, res) => {
     sop_draft: b.sop_draft !== undefined ? String(b.sop_draft) : existing.sop_draft,
     project_pitch: b.project_pitch !== undefined ? String(b.project_pitch) : existing.project_pitch,
     outreach_draft: b.outreach_draft !== undefined ? String(b.outreach_draft) : existing.outreach_draft,
+    portal_answers_json: b.portal_answers !== undefined ? JSON.stringify(b.portal_answers) : existing.portal_answers_json,
+    resume_suggestions_json: b.resume_suggestions !== undefined ? JSON.stringify(b.resume_suggestions) : existing.resume_suggestions_json,
     checklist_json: b.checklist !== undefined ? JSON.stringify(b.checklist) : existing.checklist_json,
+    skill_gap_plan_json: b.skill_gap_plan !== undefined ? JSON.stringify(b.skill_gap_plan) : existing.skill_gap_plan_json,
+    roadmap_json: b.roadmap !== undefined ? JSON.stringify(b.roadmap) : existing.roadmap_json,
+    interview_prep_json: b.interview_prep !== undefined ? JSON.stringify(b.interview_prep) : existing.interview_prep_json,
     user_notes: b.user_notes !== undefined ? String(b.user_notes) : existing.user_notes,
     status: b.status === "REVIEWED" ? "REVIEWED" : (b.status === "DRAFT" ? "DRAFT" : existing.status)
   });
@@ -1093,6 +1376,7 @@ function saveConfirmedProfileData(b, { markResumeUpload = false } = {}) {
       email = @email,
       email_notifications_enabled = @email_notifications_enabled,
       timezone = @timezone,
+      country = @country,
       resume_consent = @resume_consent,
       raw_resume_retention = @raw_resume_retention,
       resume_uploaded_at = CASE WHEN @mark_resume_upload = 1 THEN CURRENT_TIMESTAMP ELSE resume_uploaded_at END,
@@ -1105,7 +1389,9 @@ function saveConfirmedProfileData(b, { markResumeUpload = false } = {}) {
     institution: b.institution !== undefined ? b.institution : (existing.institution || "MMMUT"),
     current_year: b.current_year ? Number(b.current_year) : (existing.current_year || 2),
     graduation_year: b.graduation_year ? Number(b.graduation_year) : (existing.graduation_year || 2029),
-    cgpa: (b.cgpa !== undefined && b.cgpa !== null && b.cgpa !== "") ? parseFloat(b.cgpa) : (existing.cgpa || 8.5),
+    cgpa: b.cgpa === null
+      ? (markResumeUpload ? null : existing.cgpa)
+      : (b.cgpa !== undefined && b.cgpa !== "" && !isNaN(parseFloat(b.cgpa)) ? parseFloat(b.cgpa) : existing.cgpa),
     skills: b.skills !== undefined ? b.skills : (existing.skills || ""),
     languages: b.languages !== undefined ? b.languages : (existing.languages || ""),
     coursework: b.coursework !== undefined ? b.coursework : (existing.coursework || ""),
@@ -1126,6 +1412,7 @@ function saveConfirmedProfileData(b, { markResumeUpload = false } = {}) {
     email: b.email !== undefined ? String(b.email).trim() : (existing.email || ""),
     email_notifications_enabled: b.email_notifications_enabled !== undefined ? (Number(b.email_notifications_enabled) ? 1 : 0) : (existing.email_notifications_enabled || 0),
     timezone: b.timezone || existing.timezone || "Asia/Kolkata",
+    country: b.country || existing.country || "India",
     resume_consent: b.resume_consent !== undefined ? (b.resume_consent ? 1 : 0) : (existing.resume_consent || 0),
     raw_resume_retention: "NONE", // Never store raw resume body by default (Phase 1 privacy rule)
     mark_resume_upload: markResumeUpload ? 1 : 0
@@ -1192,7 +1479,7 @@ app.put("/api/profile", (req, res) => {
 });
 
 // Upload and Parse PDF / Text Resume (Review-before-overwrite + Zero raw retention)
-app.post("/api/profile/upload-resume", async (req, res) => {
+app.post("/api/profile/upload-resume", rateLimit(15, 15 * 60 * 1000), async (req, res) => {
   try {
     let resumeText = "";
     const userApiKey = req.get("X-User-AI-Key") || "";
@@ -1316,7 +1603,7 @@ app.get("/api/jobs", (_, res) => {
   res.json(scheduler.getJobHistory());
 });
 
-app.post("/api/jobs/run", async (req, res) => {
+app.post("/api/jobs/run", rateLimit(15, 15 * 60 * 1000), async (req, res) => {
   const { job_type } = req.body || {};
   try {
     let result;
@@ -1366,12 +1653,20 @@ app.get("/api/openapi.json", (_, res) => {
     servers: [{ url: "/api/v1" }],
     paths: {
       "/health": { get: { summary: "Service, Supabase & AI provider status" } },
-      "/opportunities": { get: { summary: "Filter & rank global opportunities" }, post: { summary: "Add opportunity" } },
+      "/opportunities": { get: { summary: "Filter & rank global opportunities" }, post: { summary: "Add opportunity (canonical deduplication)" } },
+      "/opportunities/{id}/kits": { get: { summary: "List versioned application kits" } },
       "/opportunities/{id}/kit": { post: { summary: "Generate editable application preparation kit" } },
+      "/kits/{id}": { patch: { summary: "Update kit drafts, checklist, or status" } },
+      "/researchers": { get: { summary: "Search researchers & linked opportunities" }, post: { summary: "Register researcher lead" } },
+      "/researchers/discover": { post: { summary: "Discover faculty leads from approved directory sources" } },
+      "/researchers/{id}/outreach-draft": { post: { summary: "Generate editable cold outreach email draft" } },
       "/profile": { get: { summary: "Get structured academic profile & projects" }, put: { summary: "Update profile" } },
       "/profile/upload-resume": { post: { summary: "Parse PDF/text resume for review without retaining raw text" } },
+      "/profile/export": { get: { summary: "Export structured profile, applications, and kits" } },
+      "/profile/resume-data": { delete: { summary: "Delete resume-imported sections" } },
       "/evaluate-internship": { post: { summary: "Audit third-party link/screenshot/text against profile" } },
-      "/applications": { get: { summary: "List tracked applications & stage history" }, post: { summary: "Create tracked application" } },
+      "/applications": { get: { summary: "List tracked applications, kits & stage history" }, post: { summary: "Create tracked application" } },
+      "/applications/{id}": { patch: { summary: "Update application stage with confirmation gate" } },
       "/reminders": { get: { summary: "List active deadline & follow-up reminders" } }
     }
   });

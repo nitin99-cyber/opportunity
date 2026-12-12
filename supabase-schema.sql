@@ -81,6 +81,9 @@ CREATE TABLE IF NOT EXISTS opportunities (
   publication_date TEXT,
   last_verified_at TEXT,
   saved INTEGER DEFAULT 0,
+  ignored INTEGER DEFAULT 0,
+  last_viewed_at TEXT,
+  embedding_json TEXT DEFAULT '',
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -169,6 +172,8 @@ CREATE TABLE IF NOT EXISTS profile (
   email TEXT DEFAULT '',
   email_notifications_enabled INTEGER DEFAULT 0,
   timezone TEXT DEFAULT 'Asia/Kolkata',
+  country TEXT DEFAULT 'India',
+  embedding_json TEXT DEFAULT '',
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
@@ -233,6 +238,8 @@ CREATE TABLE IF NOT EXISTS applications (
   follow_up_date TEXT,
   notes TEXT DEFAULT '',
   portal_login_info TEXT DEFAULT '',
+  submitted_kit_id INTEGER,
+  submitted_snapshot_json TEXT DEFAULT '{}',
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -254,6 +261,11 @@ CREATE TABLE IF NOT EXISTS application_kits (
   outreach_draft TEXT DEFAULT '',
   checklist_json TEXT DEFAULT '[]',
   skill_gap_plan_json TEXT DEFAULT '[]',
+  resume_diffs_json TEXT DEFAULT '[]',
+  follow_up_drafts_json TEXT DEFAULT '[]',
+  noc_lor_drafts_json TEXT DEFAULT '{}',
+  interview_prep_json TEXT DEFAULT '{}',
+  roadmap_json TEXT DEFAULT '[]',
   user_notes TEXT DEFAULT '',
   created_at TIMESTAMPTZ DEFAULT NOW(),
   updated_at TIMESTAMPTZ DEFAULT NOW()
@@ -297,4 +309,70 @@ CREATE TABLE IF NOT EXISTS notification_logs (
   error_message TEXT DEFAULT '',
   sent_at TIMESTAMPTZ DEFAULT NOW(),
   UNIQUE(recipient_email, notification_type, reference_key)
+);
+
+CREATE TABLE IF NOT EXISTS source_checks (
+  id SERIAL PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  status TEXT NOT NULL,
+  http_status INTEGER,
+  response_time_ms INTEGER,
+  content_length INTEGER,
+  new_links_found INTEGER DEFAULT 0,
+  opportunities_found INTEGER DEFAULT 0,
+  error_message TEXT DEFAULT '',
+  checked_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS source_snapshots (
+  id SERIAL PRIMARY KEY,
+  source_id INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+  content_hash TEXT NOT NULL,
+  content_preview TEXT,
+  normalized_text TEXT DEFAULT '',
+  change_type TEXT DEFAULT 'NONE',
+  diff_summary TEXT DEFAULT '',
+  change_confidence DOUBLE PRECISION DEFAULT 0.0,
+  needs_review INTEGER DEFAULT 0,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS discovery_runs (
+  id SERIAL PRIMARY KEY,
+  run_type TEXT NOT NULL DEFAULT 'SEARCH',
+  query_or_target TEXT,
+  urls_found INTEGER DEFAULT 0,
+  new_urls INTEGER DEFAULT 0,
+  opportunities_created INTEGER DEFAULT 0,
+  opportunities_updated INTEGER DEFAULT 0,
+  providers_used TEXT DEFAULT '',
+  status TEXT DEFAULT 'COMPLETED',
+  error_message TEXT DEFAULT '',
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS discovered_urls (
+  id SERIAL PRIMARY KEY,
+  url TEXT NOT NULL UNIQUE,
+  title TEXT DEFAULT '',
+  snippet TEXT DEFAULT '',
+  source_type TEXT DEFAULT 'SEARCH_RESULT',
+  discovery_run_id INTEGER REFERENCES discovery_runs(id),
+  organization TEXT DEFAULT '',
+  institution_type TEXT DEFAULT 'OTHER',
+  authenticity_score INTEGER DEFAULT 0,
+  rejection_reason TEXT DEFAULT '',
+  opportunity_id INTEGER,
+  status TEXT DEFAULT 'NEW',
+  discovered_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+  id SERIAL PRIMARY KEY,
+  job_type TEXT NOT NULL,
+  status TEXT DEFAULT 'COMPLETED',
+  started_at TIMESTAMPTZ DEFAULT NOW(),
+  finished_at TEXT,
+  summary TEXT DEFAULT '',
+  error_log TEXT DEFAULT ''
 );
