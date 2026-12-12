@@ -208,5 +208,65 @@
     "organization": "ICMR",
     "url": "https://www.icmr.gov.in/",
     "organization_type": "GOVERNMENT_RESEARCH"
+  },
+  {
+    "name": "CERN",
+    "organization": "CERN",
+    "url": "https://home.cern/",
+    "organization_type": "INTERNATIONAL_RESEARCH"
+  },
+  {
+    "name": "ETH Zürich",
+    "organization": "ETH Zürich",
+    "url": "https://ethz.ch/",
+    "organization_type": "INTERNATIONAL_UNIVERSITY"
+  },
+  {
+    "name": "DAAD",
+    "organization": "DAAD",
+    "url": "https://www.daad.de/",
+    "organization_type": "INTERNATIONAL_RESEARCH"
+  },
+  {
+    "name": "MIT",
+    "organization": "MIT",
+    "url": "https://www.mit.edu/",
+    "organization_type": "INTERNATIONAL_UNIVERSITY"
+  },
+  {
+    "name": "Stanford University",
+    "organization": "Stanford University",
+    "url": "https://www.stanford.edu/",
+    "organization_type": "INTERNATIONAL_UNIVERSITY"
+  },
+  {
+    "name": "Carnegie Mellon University",
+    "organization": "Carnegie Mellon University",
+    "url": "https://www.cmu.edu/",
+    "organization_type": "INTERNATIONAL_UNIVERSITY"
+  },
+  {
+    "name": "University of Oxford",
+    "organization": "University of Oxford",
+    "url": "https://www.ox.ac.uk/",
+    "organization_type": "INTERNATIONAL_UNIVERSITY"
+  },
+  {
+    "name": "Max Planck Institute",
+    "organization": "Max Planck Institute",
+    "url": "https://www.mpg.de/",
+    "organization_type": "INTERNATIONAL_RESEARCH"
+  },
+  {
+    "name": "Microsoft Research",
+    "organization": "Microsoft Research",
+    "url": "https://www.microsoft.com/research/",
+    "organization_type": "COMPANY"
+  },
+  {
+    "name": "Google Research",
+    "organization": "Google Research",
+    "url": "https://research.google/",
+    "organization_type": "COMPANY"
   }
 ]

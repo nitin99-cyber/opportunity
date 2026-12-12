@@ -1,16 +1,17 @@
 # Opportunity Radar — Personal Research & Internship Intelligence Engine
 
-> **Personalized academic & research opportunity discovery engine for Indian Institutes of Technology (IITs), central government research laboratories, and scientists.**
+> **Global Internship & Research Opportunity Intelligence Platform covering all 23 IITs, 31 NITs, 26 IIITs, central Indian government research organizations, and premier international research universities.**
 > Built with Node.js, Express, SQLite, HTML5, CSS3, and browser JavaScript.
 
 ---
 
 ## Features & Implemented Roadmap
 
-### 1. Discovery Infrastructure (PRD Phase 2 & FR-03)
-- **Multi-Source Discovery Engine:** Query catalog targeting official IIT and Government laboratory pages, project assistant calls, and RSS feeds.
-- **URL Deduplication:** Automatic duplicate rejection (`ON CONFLICT(url) DO NOTHING`).
-- **Discovery Runs Tracking:** Audit trail recording queries, found URLs, and new URLs in `discovery_runs`.
+### 1. Live Internet Discovery, Refinement & Classification
+- **Multi-Provider Live Web Search (`lib/search-adapter.js`):** Searches DuckDuckGo Lite, Bing Web Search RSS, and optional Gemini Google Search Grounding safely via SSRF guard (`lib/ssrf.js`).
+- **Broad Institutional Coverage (`lib/institutions-catalog.js`):** Covers all 23 IITs, 31 NITs, 26 IIITs, Indian Government & National Research Centers (DRDO, ISRO, CSIR, C-DAC, BARC, TIFR, IASc-INSA-NASI, JNCASR, IndiaAI, AICTE, IISc, IISERs), and international labs (CERN, ETH Zürich, DAAD RISE, MIT MSRP, Microsoft Research).
+- **Autonomous Refinement & Deduplication (`lib/ingestor.js`):** Fetches candidate pages, filters non-internship noise/error pages, normalizes URLs (`canonical_url`) to prevent duplicates, auto-registers high-authenticity (`>= 85%`) official portals, and classifies each opportunity into structured funding, eligibility, work mode, season, and relevance tiers.
+- **Discovery Runs Tracking:** Audit trail recording queries, search providers, found URLs, new URLs, and created/updated opportunities in `discovery_runs`.
 
 ### 2. Website Monitoring & Content Extraction (PRD Phase 3 & FR-02)
 - **Safe Fetch & SSRF Protection:** Blocks private IP ranges (RFC1918, 127.0.0.1, AWS metadata `169.254.169.254`, IPv6 loopbacks), DNS validation, request timeouts, and max byte limits.
@@ -95,7 +96,9 @@ npm run dev
 | `/api/sources` | GET, POST, PATCH | Source registry CRUD and approval workflow |
 | `/api/sources/:id/check` | POST | Trigger safe fetch, content snapshot, and link discovery |
 | `/api/discovery/stats` | GET | Discovery engine metrics |
-| `/api/discovery/run` | POST | Execute search or RSS discovery sweep |
+| `/api/discovery/run` | POST | Execute live internet search, refinement & classification sweep |
+| `/api/discovery/ingest` | POST | Refine & ingest queued URLs from `discovered_urls` |
+| `/api/discovery/urls/:id/ingest` | POST | Fetch, refine, and ingest a single discovered URL |
 | `/api/applications` | GET, POST, PATCH, DELETE | Manage application pipeline stages, notes, and dates |
 | `/api/reminders` | GET, POST | Active deadline alerts & custom reminders |
 | `/api/reminders/:id/dismiss` | PATCH | Dismiss active reminder |
@@ -107,7 +110,7 @@ npm run dev
 
 ## Testing & Security
 
-Run the comprehensive test suite (15 unit & integration tests covering SSRF protection, database migrations, matching engine, verification rules, evidence extraction, and deduplication):
+Run the comprehensive test suite (38 unit & integration tests covering SSRF protection, database migrations, matching engine, structured funding intelligence, verification rules, live search parsers, refinement/deduplication, and evidence extraction):
 
 ```powershell
 npm test

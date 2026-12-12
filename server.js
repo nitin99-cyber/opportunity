@@ -3,6 +3,7 @@ try { process.loadEnvFile(); } catch {}
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 const { initDb } = require("./db");
 const { setupSchema } = require("./lib/schema");
 const { seedDatabase } = require("./lib/seed-data");
@@ -14,20 +15,89 @@ const { ReminderManager } = require("./lib/reminders");
 const { JobScheduler } = require("./lib/scheduler");
 const { parsePdfBuffer, extractProfileFromResume } = require("./lib/resume");
 const { auditAndApplySourceApproval, evaluateSourceAuthenticity } = require("./lib/source-verifier");
+const { refineAndIngestCandidate, upsertOpportunity } = require("./lib/ingestor");
+const { evaluateExternalInternship } = require("./lib/evaluator");
+const { generateApplicationKit, formatKitRow } = require("./lib/kit-generator");
+const { getAiProviderStatus } = require("./lib/ai-provider");
+const { sendOptInNotification, dispatchDeadlineAlerts, isSmtpConfigured } = require("./lib/mailer");
+const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured } = require("./lib/postgres");
 
 const app = express();
 app.disable("x-powered-by");
+app.set("trust proxy", 1);
 
-// Security Headers Middleware
+let dbBackendStatus = { enabled: false, backend: "sqlite-local" };
+
+// Security Headers & Configurable CORS (for Web + Future Mobile Clients)
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
   res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+  if (process.env.NODE_ENV === "production") {
+    res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+  }
+
+  const allowedOrigin = process.env.CORS_ORIGIN || "";
+  if (allowedOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization,X-User-AI-Key,X-Admin-Secret");
+    if (req.method === "OPTIONS") return res.status(204).end();
+  }
+  next();
+});
+
+// Simple In-Memory Rate Limiter for Expensive Endpoints
+const rateBuckets = new Map();
+function rateLimit(maxHits = 30, windowMs = 15 * 60 * 1000) {
+  return (req, res, next) => {
+    const key = `${req.ip || "local"}:${req.path}`;
+    const now = Date.now();
+    const bucket = rateBuckets.get(key) || { count: 0, resetAt: now + windowMs };
+    if (now > bucket.resetAt) {
+      bucket.count = 0;
+      bucket.resetAt = now + windowMs;
+    }
+    bucket.count++;
+    rateBuckets.set(key, bucket);
+    if (bucket.count > maxHits) {
+      return res.status(429).json({
+        error: "Too many requests. Please wait a few minutes or supply your own key via X-User-AI-Key."
+      });
+    }
+    next();
+  };
+}
+
+// Mobile-App-Ready API Versioning (/api/v1/* -> wraps JSON envelope cleanly)
+app.use((req, res, next) => {
+  if (req.url === "/api/v1" || req.url.startsWith("/api/v1/") || req.url.startsWith("/api/v1?")) {
+    req.isV1 = true;
+    req.url = req.url.replace(/^\/api\/v1(\/|\?|$)/, "/api$1");
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+      if (body && body.openapi) return origJson(body);
+      if (res.statusCode >= 400) {
+        return origJson({ ok: false, apiVersion: "1.0", error: body?.error || body, data: null });
+      }
+      return origJson({ ok: true, apiVersion: "1.0", data: body });
+    };
+  }
   next();
 });
 
 const db = initDb();
+
+// Mirror durable SQLite mutations to Supabase PostgreSQL when DATABASE_URL is configured
+app.use((req, res, next) => {
+  if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isSupabaseConfigured()) {
+    res.on("finish", () => {
+      if (res.statusCode < 400) scheduleSupabaseSync(db, 1000);
+    });
+  }
+  next();
+});
 
 // 1. Initialize Schema & Seeds
 setupSchema(db);
@@ -42,7 +112,9 @@ const scheduler = new JobScheduler(db);
 reminders.generateReminders();
 
 // Start periodic verification and reminder checks
-scheduler.startPeriodicTasks(300000); // every 5 minutes
+if (process.env.DISABLE_BACKGROUND_SCHEDULER !== "true") {
+  scheduler.startPeriodicTasks(300000); // every 5 minutes
+}
 
 app.use(express.raw({ type: "application/pdf", limit: "15mb" }));
 app.use(express.json({ limit: "15mb" }));
@@ -53,16 +125,33 @@ const one = sql => db.prepare(sql).get();
 
 // Helper to attach match score to opportunities
 function attachMatchScores(opps) {
-  const profile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  const baseProfile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  const projects = db.prepare("SELECT title, tech_stack, description FROM profile_projects WHERE profile_id=1").all();
+  const profile = { ...baseProfile, projects };
+
   return opps.map(opp => {
-    const match = calculateMatchScore(profile, opp);
+    const fundingRows = db.prepare("SELECT * FROM opportunity_funding WHERE opportunity_id=?").all(opp.id);
+    const oppWithFunding = { ...opp, funding_components: fundingRows };
+    const match = calculateMatchScore(profile, oppWithFunding);
     const evidence = db.prepare("SELECT field_name, snippet, source_url FROM opportunity_evidence WHERE opportunity_id=?").all(opp.id);
     const appTrack = db.prepare("SELECT id, status, applied_date, follow_up_date, notes FROM applications WHERE opportunity_id=?").get(opp.id);
     return {
       ...opp,
+      funding_components: fundingRows,
       match_score: match.score,
+      relevance_score: match.relevance_score,
       eligibility_status: match.eligibility.status,
       eligibility_reasons: match.eligibility.reasons,
+      funding_score: match.funding_score,
+      funding_label: match.funding_label,
+      feasibility_score: match.feasibility_score,
+      feasibility_reasons: match.feasibility_reasons,
+      verification_status: opp.verification_status || match.verification_status,
+      matched_skills: match.matched_skills || [],
+      related_skills: match.related_skills || [],
+      missing_skills: match.missing_skills || [],
+      unknown_requirements: match.unknown_requirements || [],
+      match_disclaimer: match.match_disclaimer,
       match_breakdown: match.breakdown,
       match_factors: match.factors,
       evidence,
@@ -76,7 +165,15 @@ function attachMatchScores(opps) {
 // ==========================================
 
 // Health
-app.get("/api/health", (_, res) => res.json({ ok: true, version: "1.0.0", mode: "local" }));
+app.get("/api/health", (_, res) => res.json({
+  ok: true,
+  version: "1.1.0",
+  mode: process.env.NODE_ENV || "development",
+  dbBackend: dbBackendStatus.backend,
+  supabaseEnabled: isSupabaseConfigured(),
+  smtpConfigured: isSmtpConfigured(),
+  aiStatus: getAiProviderStatus()
+}));
 
 // 1. Dashboard Overview (PRD Section 10.1 & FR-09)
 app.get("/api/dashboard", (_, res) => {
@@ -104,6 +201,9 @@ app.get("/api/dashboard", (_, res) => {
     profile,
     stats: {
       opportunities: one("SELECT COUNT(*) n FROM opportunities").n,
+      globalOpportunities: one("SELECT COUNT(*) n FROM opportunities WHERE is_international=1").n,
+      fullyFunded: one("SELECT COUNT(*) n FROM opportunities WHERE funding_classification='FULLY_FUNDED'").n,
+      summer2027: one("SELECT COUNT(*) n FROM opportunities WHERE season LIKE '%Summer 2027%'").n,
       saved: one("SELECT COUNT(*) n FROM opportunities WHERE saved=1").n,
       researchers: one("SELECT COUNT(*) n FROM researchers").n,
       sources: one("SELECT COUNT(*) n FROM sources").n,
@@ -119,40 +219,138 @@ app.get("/api/dashboard", (_, res) => {
   });
 });
 
-// 2. Opportunities (PRD Section 6 FR-05, FR-06, FR-07, FR-08)
+// 2. Opportunities (PRD Section 6 FR-05, FR-06, FR-07, FR-08 & Updated Plan)
 app.get("/api/opportunities", (req, res) => {
   let opps = all("SELECT * FROM opportunities ORDER BY id DESC");
   opps = attachMatchScores(opps);
 
   const q = String(req.query.q || "").trim().toLowerCase();
+  const region = String(req.query.region || "").trim();
+  const workMode = String(req.query.work_mode || "").trim().toUpperCase();
+  const season = String(req.query.season || "").trim();
   const category = String(req.query.category || "").trim();
   const funding = String(req.query.funding || "").trim();
   const eligibility = String(req.query.eligibility || "").trim();
   const verification = String(req.query.verification || "").trim();
   const organization = String(req.query.organization || "").trim();
+  const institutionType = String(req.query.institution_type || "").trim().toUpperCase();
   const savedOnly = req.query.saved === "1";
   const minScore = Number(req.query.min_score) || 0;
   const sort = String(req.query.sort || "score");
 
+  // 1. Text search across all relevant fields
   if (q) {
     opps = opps.filter(o => 
-      [o.title, o.organization, o.department, o.description, o.skills_required, o.eligibility]
+      [o.title, o.organization, o.department, o.description, o.skills_required, o.eligibility, o.country, o.region, o.location]
         .join(" ").toLowerCase().includes(q)
     );
   }
-  if (category) opps = opps.filter(o => o.category === category);
-  if (funding) opps = opps.filter(o => o.funding === funding);
-  if (eligibility) opps = opps.filter(o => o.eligibility_status === eligibility);
-  if (verification) opps = opps.filter(o => o.verification_status === verification);
-  if (organization) opps = opps.filter(o => o.organization.toLowerCase() === organization.toLowerCase());
-  if (savedOnly) opps = opps.filter(o => o.saved === 1);
-  if (minScore > 0) opps = opps.filter(o => o.match_score >= minScore);
+
+  // 2. Region Filter (Worldwide = All)
+  if (region && region !== "Worldwide" && region !== "ALL" && region !== "All") {
+    opps = opps.filter(o => {
+      const r = (o.region || "").toLowerCase();
+      const c = (o.country || "").toLowerCase();
+      const target = region.toLowerCase();
+      if (target === "india") return r === "india" || c === "india";
+      return r === target || c === target;
+    });
+  }
+
+  // 3. Work Mode Filter (All = All)
+  if (workMode && workMode !== "ALL" && workMode !== "ALL WORK MODES") {
+    opps = opps.filter(o => (o.work_mode || "ON_SITE").toUpperCase() === workMode);
+  }
+
+  // 4. Season Filter (Default: Summer 2027)
+  if (season && season !== "ALL" && season !== "All seasons") {
+    opps = opps.filter(o => (o.season || "").toLowerCase().includes(season.toLowerCase()));
+  }
+
+  // 5. Category Filter
+  if (category && category !== "ALL" && category !== "All opportunities") {
+    opps = opps.filter(o => o.category === category);
+  }
+
+  // 6. Funding Filter
+  if (funding) {
+    if (funding === "FULLY_FUNDED") {
+      opps = opps.filter(o => o.funding_classification === "FULLY_FUNDED");
+    } else if (funding === "SUBSTANTIALLY_FUNDED") {
+      opps = opps.filter(o => ["FULLY_FUNDED", "SUBSTANTIALLY_FUNDED"].includes(o.funding_classification));
+    } else if (funding === "PAID") {
+      opps = opps.filter(o => o.funding === "PAID" || o.funding === "FUNDED");
+    }
+    // If FULLY_FUNDED_PREFERRED: retain all opportunities, but sort preference will apply
+  }
+
+  // 7. Eligibility Filter
+  if (eligibility && eligibility !== "ALL") {
+    opps = opps.filter(o => o.eligibility_status === eligibility);
+  }
+
+  // 8. Verification Filter
+  if (verification && verification !== "ALL") {
+    opps = opps.filter(o => o.verification_status === verification);
+  }
+
+  // 9. Organization Filter
+  if (organization) {
+    opps = opps.filter(o => o.organization.toLowerCase() === organization.toLowerCase());
+  }
+
+  // 9b. Institution Type Filter (IIT, NIT, IIIT, GOV_RESEARCH, INTERNATIONAL)
+  if (institutionType && institutionType !== "ALL") {
+    if (institutionType === "INTERNATIONAL") {
+      opps = opps.filter(o => o.is_international === 1 || ["INTL_UNIV", "INTL_RESEARCH", "COMPANY"].includes(o.institution_type));
+    } else if (institutionType === "GOV" || institutionType === "GOV_RESEARCH") {
+      opps = opps.filter(o => o.institution_type === "GOV_RESEARCH" || o.category === "GOV_INTERNSHIP");
+    } else {
+      opps = opps.filter(o => (o.institution_type || "").toUpperCase() === institutionType);
+    }
+  }
+
+  // 10. Saved Only
+  if (savedOnly) {
+    opps = opps.filter(o => o.saved === 1);
+  }
+
+  // 11. Min Score
+  if (minScore > 0) {
+    opps = opps.filter(o => o.match_score >= minScore);
+  }
 
   // Sorting
-  if (sort === "score") {
-    opps.sort((a, b) => b.match_score - a.match_score);
+  if (sort === "score" || sort === "default") {
+    opps.sort((a, b) => {
+      let scoreA = a.match_score;
+      let scoreB = b.match_score;
+
+      // Fully funded preference boost in ranking
+      if (!funding || funding === "FULLY_FUNDED_PREFERRED") {
+        if (a.funding_classification === "FULLY_FUNDED") scoreA += 12;
+        if (b.funding_classification === "FULLY_FUNDED") scoreB += 12;
+        if (a.funding_classification === "SUBSTANTIALLY_FUNDED") scoreA += 6;
+        if (b.funding_classification === "SUBSTANTIALLY_FUNDED") scoreB += 6;
+      }
+
+      // Demote ineligible
+      if (a.eligibility_status === "INELIGIBLE") scoreA -= 25;
+      if (b.eligibility_status === "INELIGIBLE") scoreB -= 25;
+
+      // Active vs expired / closed
+      const today = new Date().toISOString().split("T")[0];
+      if ((a.deadline && a.deadline < today) || a.application_status === "CLOSED" || a.verification_status === "STALE") scoreA -= 35;
+      if ((b.deadline && b.deadline < today) || b.application_status === "CLOSED" || b.verification_status === "STALE") scoreB -= 35;
+
+      return scoreB - scoreA;
+    });
   } else if (sort === "deadline") {
     opps.sort((a, b) => (a.deadline || "9999").localeCompare(b.deadline || "9999"));
+  } else if (sort === "relevance") {
+    opps.sort((a, b) => (b.relevance_score || 0) - (a.relevance_score || 0));
+  } else if (sort === "funding") {
+    opps.sort((a, b) => (b.funding_score || 0) - (a.funding_score || 0));
   } else if (sort === "newest") {
     opps.sort((a, b) => b.id - a.id);
   }
@@ -177,16 +375,20 @@ app.post("/api/opportunities", (req, res) => {
 
   const r = db.prepare(`
     INSERT INTO opportunities (
-      title, organization, department, laboratory, category, location, funding,
-      stipend_amount, duration, deadline, official_url, application_url, application_procedure,
-      description, eligibility, degree_requirements, branch_requirements, year_requirements,
-      cgpa_requirements, skills_required, application_status, verification_status,
+      title, organization, department, laboratory, category, location, country, region,
+      work_mode, season, is_international, funding, funding_classification, funding_score,
+      stipend_amount, duration, deadline, is_predicted_date, official_url, application_url,
+      application_procedure, description, eligibility, degree_requirements, branch_requirements,
+      year_requirements, cgpa_requirements, skills_required, nationality_restrictions,
+      language_requirements, visa_support, application_status, verification_status,
       confidence_score, source_url
     ) VALUES (
-      @title, @organization, @department, @laboratory, @category, @location, @funding,
-      @stipend_amount, @duration, @deadline, @official_url, @application_url, @application_procedure,
-      @description, @eligibility, @degree_requirements, @branch_requirements, @year_requirements,
-      @cgpa_requirements, @skills_required, @application_status, @verification_status,
+      @title, @organization, @department, @laboratory, @category, @location, @country, @region,
+      @work_mode, @season, @is_international, @funding, @funding_classification, @funding_score,
+      @stipend_amount, @duration, @deadline, @is_predicted_date, @official_url, @application_url,
+      @application_procedure, @description, @eligibility, @degree_requirements, @branch_requirements,
+      @year_requirements, @cgpa_requirements, @skills_required, @nationality_restrictions,
+      @language_requirements, @visa_support, @application_status, @verification_status,
       @confidence_score, @source_url
     )
   `).run({
@@ -196,10 +398,18 @@ app.post("/api/opportunities", (req, res) => {
     laboratory: b.laboratory || "",
     category: b.category || "RESEARCH_INTERNSHIP",
     location: b.location || "India",
+    country: b.country || "India",
+    region: b.region || "India",
+    work_mode: b.work_mode || "ON_SITE",
+    season: b.season || "Summer 2027",
+    is_international: b.is_international ? 1 : 0,
     funding: b.funding || "UNKNOWN",
+    funding_classification: b.funding_classification || "UNKNOWN",
+    funding_score: Number(b.funding_score) || 0.0,
     stipend_amount: b.stipend_amount || "",
     duration: b.duration || "",
     deadline: b.deadline || null,
+    is_predicted_date: b.is_predicted_date ? 1 : 0,
     official_url: b.official_url || null,
     application_url: b.application_url || null,
     application_procedure: b.application_procedure || "",
@@ -210,21 +420,40 @@ app.post("/api/opportunities", (req, res) => {
     year_requirements: b.year_requirements || "",
     cgpa_requirements: b.cgpa_requirements || "",
     skills_required: b.skills_required || "",
+    nationality_restrictions: b.nationality_restrictions || "",
+    language_requirements: b.language_requirements || "",
+    visa_support: b.visa_support || "",
     application_status: ver.application_status,
     verification_status: ver.verification_status,
     confidence_score: 1.0,
     source_url: b.official_url || null
   });
 
-  const inserted = db.prepare("SELECT * FROM opportunities WHERE id=?").get(r.lastInsertRowid);
-  res.status(201).json(inserted);
+  const oppId = r.lastInsertRowid;
+
+  // Insert funding components if provided
+  if (b.funding_components && Array.isArray(b.funding_components)) {
+    const insertFC = db.prepare(`
+      INSERT INTO opportunity_funding (opportunity_id, component, amount, currency, frequency, is_covered, is_unknown, evidence_snippet, source_url)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const fc of b.funding_components) {
+      insertFC.run(oppId, fc.component, fc.amount || "", fc.currency || "", fc.frequency || "", fc.is_covered || 0, fc.is_unknown || 0, fc.evidence_snippet || "", b.official_url || "");
+    }
+  }
+
+  const inserted = db.prepare("SELECT * FROM opportunities WHERE id=?").get(oppId);
+  const [scored] = attachMatchScores([inserted]);
+  res.status(201).json(scored);
 });
 
 app.patch("/api/opportunities/:id", (req, res) => {
   const b = req.body || {};
   const allowed = [
     "saved", "application_status", "verification_status", "deadline", "funding",
-    "stipend_amount", "title", "department", "description", "eligibility"
+    "funding_classification", "funding_score", "stipend_amount", "title", "department",
+    "description", "eligibility", "work_mode", "season", "region", "country",
+    "is_predicted_date", "nationality_restrictions", "language_requirements", "visa_support"
   ];
   const keys = allowed.filter(k => b[k] !== undefined);
   if (!keys.length) return res.status(400).json({ error: "No supported fields supplied" });
@@ -232,6 +461,22 @@ app.patch("/api/opportunities/:id", (req, res) => {
   const sets = keys.map(k => `${k}=@${k}`).join(", ");
   const result = db.prepare(`UPDATE opportunities SET ${sets} WHERE id=@id`).run({ ...b, id: Number(req.params.id) });
   if (!result.changes) return res.status(404).json({ error: "Opportunity not found" });
+
+  // Phase 4: Idempotent Save -> INTERESTED application link
+  if (Number(b.saved) === 1) {
+    const oppId = Number(req.params.id);
+    const ins = db.prepare(`
+      INSERT INTO applications (opportunity_id, status, notes)
+      SELECT ?, 'INTERESTED', 'Shortlisted from Explorer'
+      WHERE NOT EXISTS (SELECT 1 FROM applications WHERE opportunity_id = ?)
+    `).run(oppId, oppId);
+    if (ins.changes > 0) {
+      db.prepare(`
+        INSERT INTO application_stage_history (application_id, from_status, to_status, user_confirmed, note)
+        VALUES (?, '', 'INTERESTED', 1, 'Shortlisted via Save')
+      `).run(ins.lastInsertRowid);
+    }
+  }
 
   const updated = db.prepare("SELECT * FROM opportunities WHERE id=?").get(Number(req.params.id));
   const [scored] = attachMatchScores([updated]);
@@ -244,20 +489,42 @@ app.delete("/api/opportunities/:id", (req, res) => {
   res.json({ ok: true, deleted: req.params.id });
 });
 
-// 3. Researchers & Labs (PRD Section 6 FR-04 & Section 10.3)
+// 3. Researchers & Labs (Phase 6 — Linked to Organizations & Opportunities; leads stay distinct from vacancies)
 app.get("/api/researchers", (req, res) => {
-  let rows = all("SELECT * FROM researchers ORDER BY id DESC");
+  let rows = all(`
+    SELECT r.*, o.location AS org_location, o.website AS org_website
+    FROM researchers r
+    LEFT JOIN organizations o ON r.organization_id = o.id OR LOWER(r.organization) = LOWER(o.name)
+    ORDER BY r.id DESC
+  `);
   const q = String(req.query.q || "").trim().toLowerCase();
   const org = String(req.query.organization || "").trim().toLowerCase();
   const signal = String(req.query.signal_status || "").trim();
 
   if (q) {
-    rows = rows.filter(r => 
+    rows = rows.filter(r =>
       [r.name, r.organization, r.department, r.research_areas, r.notes].join(" ").toLowerCase().includes(q)
     );
   }
   if (org) rows = rows.filter(r => r.organization.toLowerCase() === org);
   if (signal) rows = rows.filter(r => r.signal_status === signal);
+
+  rows = rows.map(r => {
+    const linked = db.prepare(`
+      SELECT opp.id, opp.title, opp.application_status, opp.deadline, ro.relationship_type
+      FROM researcher_opportunities ro
+      JOIN opportunities opp ON ro.opportunity_id = opp.id
+      WHERE ro.researcher_id = ?
+    `).all(r.id);
+    const orgOpps = linked.length === 0
+      ? db.prepare("SELECT id, title, application_status, deadline, 'SAME_ORGANIZATION' AS relationship_type FROM opportunities WHERE LOWER(organization) = LOWER(?) LIMIT 3").all(r.organization)
+      : [];
+    return {
+      ...r,
+      is_confirmed_vacancy: r.signal_status === "CONFIRMED_OPEN",
+      linked_opportunities: linked.length > 0 ? linked : orgOpps
+    };
+  });
 
   res.json(rows);
 });
@@ -266,17 +533,19 @@ app.post("/api/researchers", (req, res) => {
   const b = req.body || {};
   if (!b.name || !b.organization) return res.status(400).json({ error: "Name and organization required" });
 
+  const orgRow = db.prepare("SELECT id FROM organizations WHERE LOWER(name) = LOWER(?)").get(b.organization);
   const r = db.prepare(`
     INSERT INTO researchers (
-      name, organization, department, designation, research_areas,
+      name, organization, organization_id, department, designation, research_areas,
       profile_url, lab_url, email, signal_status, recruitment_evidence, notes
     ) VALUES (
-      @name, @organization, @department, @designation, @research_areas,
+      @name, @organization, @organization_id, @department, @designation, @research_areas,
       @profile_url, @lab_url, @email, @signal_status, @recruitment_evidence, @notes
     )
   `).run({
     name: b.name,
     organization: b.organization,
+    organization_id: orgRow ? orgRow.id : null,
     department: b.department || "",
     designation: b.designation || "",
     research_areas: b.research_areas || "",
@@ -289,6 +558,17 @@ app.post("/api/researchers", (req, res) => {
   });
 
   res.status(201).json(db.prepare("SELECT * FROM researchers WHERE id=?").get(r.lastInsertRowid));
+});
+
+app.post("/api/researchers/:id/link-opportunity", (req, res) => {
+  const b = req.body || {};
+  if (!b.opportunity_id) return res.status(400).json({ error: "opportunity_id required" });
+  db.prepare(`
+    INSERT INTO researcher_opportunities (researcher_id, opportunity_id, relationship_type, evidence_snippet)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(researcher_id, opportunity_id) DO UPDATE SET relationship_type = excluded.relationship_type
+  `).run(Number(req.params.id), Number(b.opportunity_id), b.relationship_type || "HOST_LAB", b.evidence_snippet || "");
+  res.status(201).json({ ok: true });
 });
 
 app.patch("/api/researchers/:id", (req, res) => {
@@ -474,29 +754,100 @@ app.get("/api/discovery/queries", (_, res) => {
 app.get("/api/discovery/urls", (req, res) => {
   const status = req.query.status ? String(req.query.status) : null;
   const rows = status
-    ? db.prepare("SELECT * FROM discovered_urls WHERE status=? ORDER BY id DESC LIMIT 50").all(status)
-    : all("SELECT * FROM discovered_urls ORDER BY id DESC LIMIT 50");
+    ? db.prepare("SELECT * FROM discovered_urls WHERE status=? ORDER BY id DESC LIMIT 100").all(status)
+    : all("SELECT * FROM discovered_urls ORDER BY id DESC LIMIT 100");
   res.json(rows);
 });
 
 app.post("/api/discovery/run", async (req, res) => {
-  const { run_type, query } = req.body || {};
+  const { run_type, query, specs, autoIngest, ingestLimit, allowAggregators, useGeminiGrounding } = req.body || {};
   try {
-    const runResult = await discovery.runDiscovery(run_type || "SEARCH", query);
+    const runResult = await discovery.runDiscovery(run_type || "SEARCH", query || null, {
+      specs: specs || {},
+      autoIngest: autoIngest !== false,
+      ingestLimit: Number(ingestLimit) || 15,
+      allowAggregators: Boolean(allowAggregators),
+      useGeminiGrounding: Boolean(useGeminiGrounding)
+    });
     res.json(runResult);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-// 7. Applications Tracking Pipeline (PRD FR-10 & Section 10.7)
+app.post("/api/discovery/ingest", async (req, res) => {
+  const { limit, allowAggregators } = req.body || {};
+  try {
+    const result = await discovery.processDiscoveryQueue({
+      limit: Number(limit) || 15,
+      allowAggregators: Boolean(allowAggregators)
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/discovery/urls/:id/ingest", async (req, res) => {
+  const row = db.prepare("SELECT * FROM discovered_urls WHERE id=?").get(Number(req.params.id));
+  if (!row) return res.status(404).json({ error: "Discovered URL not found" });
+  try {
+    const outcome = await refineAndIngestCandidate(db, row, { allowAggregators: true });
+    if (outcome.status === "EXTRACTED") {
+      db.prepare("UPDATE discovered_urls SET status='EXTRACTED', opportunity_id=?, authenticity_score=? WHERE id=?")
+        .run(outcome.opportunity_id, outcome.authenticity_score || row.authenticity_score || 0, row.id);
+    } else {
+      db.prepare("UPDATE discovered_urls SET status='IGNORED', rejection_reason=? WHERE id=?")
+        .run(outcome.reason || "Rejected", row.id);
+    }
+    res.json({ ok: true, ...outcome });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 6b. Third-Party Internship Verifier, Lookup & Suitability Evaluator
+app.post("/api/evaluate-internship", rateLimit(25, 15 * 60 * 1000), async (req, res) => {
+  const b = req.body || {};
+  try {
+    const report = await evaluateExternalInternship(db, {
+      url: b.url,
+      description: b.description,
+      imageBase64: b.imageBase64,
+      imageMimeType: b.imageMimeType
+    }, {
+      skipWebLookup: Boolean(b.skipWebLookup),
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || ""
+    });
+
+    if (!report.ok) {
+      return res.status(422).json(report);
+    }
+
+    if (b.saveToCatalog) {
+      const saved = upsertOpportunity(db, report.extracted);
+      report.saved_opportunity = saved;
+    }
+
+    res.json(report);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// 7. Applications Tracking Pipeline & Versioned Application Kits (Phase 3 & 4)
 app.get("/api/applications", (_, res) => {
   const rows = all(`
     SELECT a.*, o.title, o.organization, o.category, o.deadline, o.official_url, o.funding
     FROM applications a
     JOIN opportunities o ON a.opportunity_id = o.id
     ORDER BY a.updated_at DESC
-  `);
+  `).map(row => ({
+    ...row,
+    history: db.prepare("SELECT * FROM application_stage_history WHERE application_id=? ORDER BY id DESC").all(row.id),
+    latest_kit: formatKitRow(db.prepare("SELECT * FROM application_kits WHERE opportunity_id=? ORDER BY id DESC LIMIT 1").get(row.opportunity_id))
+  }));
   res.json(rows);
 });
 
@@ -504,24 +855,48 @@ app.post("/api/applications", (req, res) => {
   const b = req.body || {};
   if (!b.opportunity_id) return res.status(400).json({ error: "Opportunity ID required" });
 
-  const existing = db.prepare("SELECT * FROM applications WHERE opportunity_id=?").get(Number(b.opportunity_id));
+  const oppId = Number(b.opportunity_id);
+  const existing = db.prepare("SELECT * FROM applications WHERE opportunity_id=?").get(oppId);
   if (existing) {
+    if (b.idempotent) {
+      const fullExisting = db.prepare(`
+        SELECT a.*, o.title, o.organization, o.category, o.deadline, o.official_url, o.funding
+        FROM applications a JOIN opportunities o ON a.opportunity_id = o.id WHERE a.id=?
+      `).get(existing.id);
+      return res.status(200).json(fullExisting);
+    }
     return res.status(409).json({ error: "Opportunity is already being tracked in your applications" });
   }
+
+  const targetStatus = b.status || "INTERESTED";
+  if (targetStatus === "APPLIED" && !b.user_confirmed_submission) {
+    return res.status(400).json({
+      error: "Explicit user confirmation required before recording APPLIED status.",
+      needs_user_confirmation: true
+    });
+  }
+
+  const appliedDate = targetStatus === "APPLIED"
+    ? (b.applied_date || new Date().toISOString().split("T")[0])
+    : null;
 
   const r = db.prepare(`
     INSERT INTO applications (opportunity_id, status, applied_date, follow_up_date, notes, portal_login_info)
     VALUES (@opportunity_id, @status, @applied_date, @follow_up_date, @notes, @portal_login_info)
   `).run({
-    opportunity_id: Number(b.opportunity_id),
-    status: b.status || "INTERESTED",
-    applied_date: b.applied_date || null,
+    opportunity_id: oppId,
+    status: targetStatus,
+    applied_date: appliedDate,
     follow_up_date: b.follow_up_date || null,
     notes: b.notes || "",
     portal_login_info: b.portal_login_info || ""
   });
 
-  // Re-sync reminders if follow up was set
+  db.prepare(`
+    INSERT INTO application_stage_history (application_id, from_status, to_status, user_confirmed, note)
+    VALUES (?, '', ?, ?, ?)
+  `).run(r.lastInsertRowid, targetStatus, b.user_confirmed_submission ? 1 : 0, b.notes || "Created tracker entry");
+
   if (b.follow_up_date) reminders.generateReminders();
 
   const inserted = db.prepare(`
@@ -536,30 +911,113 @@ app.post("/api/applications", (req, res) => {
 
 app.patch("/api/applications/:id", (req, res) => {
   const b = req.body || {};
+  const appId = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM applications WHERE id=?").get(appId);
+  if (!existing) return res.status(404).json({ error: "Application not found" });
+
   const allowed = ["status", "applied_date", "follow_up_date", "notes", "portal_login_info"];
   const keys = allowed.filter(k => b[k] !== undefined);
   if (!keys.length) return res.status(400).json({ error: "No supported fields" });
 
-  const sets = keys.map(k => `${k}=@${k}`).join(", ") + ", updated_at=CURRENT_TIMESTAMP";
-  const result = db.prepare(`UPDATE applications SET ${sets} WHERE id=@id`).run({ ...b, id: Number(req.params.id) });
-  if (!result.changes) return res.status(404).json({ error: "Application not found" });
+  const patchData = { ...b, id: appId };
 
-  if (b.follow_up_date) reminders.generateReminders();
+  // Enforce explicit user confirmation before setting APPLIED & stamping applied_date
+  if (b.status === "APPLIED" && existing.status !== "APPLIED") {
+    if (!b.user_confirmed_submission) {
+      return res.status(400).json({
+        error: "Explicit user confirmation required before marking as APPLIED.",
+        needs_user_confirmation: true
+      });
+    }
+    const todayStr = new Date().toISOString().split("T")[0];
+    if (!b.applied_date) {
+      patchData.applied_date = todayStr;
+      if (!keys.includes("applied_date")) keys.push("applied_date");
+    }
+    if (!b.follow_up_date && !existing.follow_up_date) {
+      const followDate = new Date(Date.now() + 14 * 86400000).toISOString().split("T")[0];
+      patchData.follow_up_date = followDate;
+      if (!keys.includes("follow_up_date")) keys.push("follow_up_date");
+    }
+  }
+
+  const sets = keys.map(k => `${k}=@${k}`).join(", ") + ", updated_at=CURRENT_TIMESTAMP";
+  db.prepare(`UPDATE applications SET ${sets} WHERE id=@id`).run(patchData);
+
+  if (b.status && b.status !== existing.status) {
+    db.prepare(`
+      INSERT INTO application_stage_history (application_id, from_status, to_status, user_confirmed, note)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(appId, existing.status, b.status, b.user_confirmed_submission ? 1 : 0, b.notes || "");
+  }
+
+  if (patchData.follow_up_date) reminders.generateReminders();
 
   const updated = db.prepare(`
     SELECT a.*, o.title, o.organization, o.category, o.deadline, o.official_url, o.funding
     FROM applications a
     JOIN opportunities o ON a.opportunity_id = o.id
     WHERE a.id=?
-  `).get(Number(req.params.id));
+  `).get(appId);
 
-  res.json(updated);
+  res.json({
+    ...updated,
+    history: db.prepare("SELECT * FROM application_stage_history WHERE application_id=? ORDER BY id DESC").all(appId)
+  });
 });
 
 app.delete("/api/applications/:id", (req, res) => {
   const r = db.prepare("DELETE FROM applications WHERE id=?").run(Number(req.params.id));
   if (!r.changes) return res.status(404).json({ error: "Not found" });
   res.json({ ok: true, deleted: req.params.id });
+});
+
+// Phase 3: Explicit Versioned Application Kit Endpoints (Never auto-sends/submits)
+app.get("/api/opportunities/:id/kits", (req, res) => {
+  const rows = db.prepare("SELECT * FROM application_kits WHERE opportunity_id=? ORDER BY id DESC").all(Number(req.params.id));
+  res.json(rows.map(formatKitRow));
+});
+
+app.post("/api/opportunities/:id/kit", async (req, res) => {
+  try {
+    const kit = await generateApplicationKit(db, Number(req.params.id), {
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || "",
+      skipAi: Boolean(req.body && req.body.skipAi)
+    });
+    res.status(201).json(kit);
+  } catch (err) {
+    res.status(err.message === "Opportunity not found" ? 404 : 400).json({ error: err.message });
+  }
+});
+
+app.patch("/api/kits/:id", (req, res) => {
+  const b = req.body || {};
+  const kitId = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM application_kits WHERE id=?").get(kitId);
+  if (!existing) return res.status(404).json({ error: "Kit not found" });
+
+  db.prepare(`
+    UPDATE application_kits SET
+      sop_draft = @sop_draft,
+      project_pitch = @project_pitch,
+      outreach_draft = @outreach_draft,
+      checklist_json = @checklist_json,
+      user_notes = @user_notes,
+      status = @status,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = @id
+  `).run({
+    id: kitId,
+    sop_draft: b.sop_draft !== undefined ? String(b.sop_draft) : existing.sop_draft,
+    project_pitch: b.project_pitch !== undefined ? String(b.project_pitch) : existing.project_pitch,
+    outreach_draft: b.outreach_draft !== undefined ? String(b.outreach_draft) : existing.outreach_draft,
+    checklist_json: b.checklist !== undefined ? JSON.stringify(b.checklist) : existing.checklist_json,
+    user_notes: b.user_notes !== undefined ? String(b.user_notes) : existing.user_notes,
+    status: b.status === "REVIEWED" ? "REVIEWED" : (b.status === "DRAFT" ? "DRAFT" : existing.status)
+  });
+
+  res.json(formatKitRow(db.prepare("SELECT * FROM application_kits WHERE id=?").get(kitId)));
 });
 
 // 8. Deadlines & Reminders (PRD FR-11 & Section 10.8)
@@ -585,13 +1043,27 @@ app.patch("/api/reminders/:id/dismiss", (req, res) => {
   res.json({ ok: true, dismissed: req.params.id });
 });
 
-// 9. Candidate Profile (PRD FR-01 & Section 10.9)
-app.get("/api/profile", (_, res) => {
-  res.json(db.prepare("SELECT * FROM profile WHERE id=1").get());
-});
+// 9. Candidate Profile & Structured Resume Foundation (Phase 1)
+function getFullProfile(profileId = 1) {
+  const base = db.prepare("SELECT * FROM profile WHERE id=?").get(profileId) || {};
+  let links = {};
+  try { links = base.portfolio_links ? JSON.parse(base.portfolio_links) : {}; } catch { links = {}; }
+  return {
+    ...base,
+    portfolio_links: links,
+    projects: db.prepare("SELECT * FROM profile_projects WHERE profile_id=? ORDER BY id DESC").all(profileId),
+    experiences: db.prepare("SELECT * FROM profile_experiences WHERE profile_id=? ORDER BY id DESC").all(profileId),
+    publications: db.prepare("SELECT * FROM profile_publications WHERE profile_id=? ORDER BY id DESC").all(profileId),
+    education: db.prepare("SELECT * FROM profile_education WHERE profile_id=? ORDER BY id DESC").all(profileId)
+  };
+}
 
-app.put("/api/profile", (req, res) => {
-  const b = req.body || {};
+function saveConfirmedProfileData(b, { markResumeUpload = false } = {}) {
+  const existing = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  const linksJson = typeof b.portfolio_links === "object" && b.portfolio_links !== null
+    ? JSON.stringify(b.portfolio_links)
+    : (typeof b.portfolio_links === "string" ? b.portfolio_links : (existing.portfolio_links || "{}"));
+
   db.prepare(`
     UPDATE profile SET
       name = @name,
@@ -603,52 +1075,135 @@ app.put("/api/profile", (req, res) => {
       cgpa = @cgpa,
       skills = @skills,
       languages = @languages,
+      coursework = @coursework,
       technical_interests = @technical_interests,
       research_interests = @research_interests,
       preferred_locations = @preferred_locations,
+      location_preference = @location_preference,
+      willing_to_relocate = @willing_to_relocate,
+      passport_held = @passport_held,
+      open_to_international = @open_to_international,
+      target_season = @target_season,
       funding_preference = @funding_preference,
       preferred_duration = @preferred_duration,
       availability = @availability,
       preferences = @preferences,
+      bio = @bio,
+      portfolio_links = @portfolio_links,
+      email = @email,
+      email_notifications_enabled = @email_notifications_enabled,
+      timezone = @timezone,
+      resume_consent = @resume_consent,
+      raw_resume_retention = @raw_resume_retention,
+      resume_uploaded_at = CASE WHEN @mark_resume_upload = 1 THEN CURRENT_TIMESTAMP ELSE resume_uploaded_at END,
       updated_at = CURRENT_TIMESTAMP
     WHERE id = 1
   `).run({
-    name: b.name || "Student Researcher",
-    degree: b.degree || "B.Tech",
-    branch: b.branch || "Computer Science and Engineering",
-    institution: b.institution || "MMMUT",
-    current_year: Number(b.current_year) || 2,
-    graduation_year: Number(b.graduation_year) || 2029,
-    cgpa: parseFloat(b.cgpa) || 8.5,
-    skills: b.skills || "",
-    languages: b.languages || "",
-    technical_interests: b.technical_interests || "",
-    research_interests: b.research_interests || "",
-    preferred_locations: b.preferred_locations || "",
-    funding_preference: b.funding_preference || "PRIORITIZE_PAID",
-    preferred_duration: b.preferred_duration || "",
-    availability: b.availability || "",
-    preferences: b.preferences || ""
+    name: b.name || existing.name || "Student Researcher",
+    degree: b.degree !== undefined ? b.degree : (existing.degree || "B.Tech"),
+    branch: b.branch !== undefined ? b.branch : (existing.branch || "Computer Science and Engineering"),
+    institution: b.institution !== undefined ? b.institution : (existing.institution || "MMMUT"),
+    current_year: b.current_year ? Number(b.current_year) : (existing.current_year || 2),
+    graduation_year: b.graduation_year ? Number(b.graduation_year) : (existing.graduation_year || 2029),
+    cgpa: (b.cgpa !== undefined && b.cgpa !== null && b.cgpa !== "") ? parseFloat(b.cgpa) : (existing.cgpa || 8.5),
+    skills: b.skills !== undefined ? b.skills : (existing.skills || ""),
+    languages: b.languages !== undefined ? b.languages : (existing.languages || ""),
+    coursework: b.coursework !== undefined ? b.coursework : (existing.coursework || ""),
+    technical_interests: b.technical_interests !== undefined ? b.technical_interests : (existing.technical_interests || ""),
+    research_interests: b.research_interests !== undefined ? b.research_interests : (existing.research_interests || ""),
+    preferred_locations: b.preferred_locations || existing.preferred_locations || "India, Remote",
+    location_preference: b.location_preference || b.preferred_locations || existing.location_preference || "India, Remote",
+    willing_to_relocate: b.willing_to_relocate !== undefined ? (Number(b.willing_to_relocate) ? 1 : 0) : (existing.willing_to_relocate || 0),
+    passport_held: b.passport_held !== undefined ? (Number(b.passport_held) ? 1 : 0) : (existing.passport_held ?? 1),
+    open_to_international: b.open_to_international !== undefined ? (Number(b.open_to_international) ? 1 : 0) : (existing.open_to_international ?? 1),
+    target_season: b.target_season || existing.target_season || "Summer 2027",
+    funding_preference: b.funding_preference || existing.funding_preference || "PRIORITIZE_PAID",
+    preferred_duration: b.preferred_duration !== undefined ? b.preferred_duration : (existing.preferred_duration || ""),
+    availability: b.availability !== undefined ? b.availability : (existing.availability || ""),
+    preferences: b.preferences !== undefined ? b.preferences : (existing.preferences || ""),
+    bio: b.bio !== undefined ? b.bio : (existing.bio || ""),
+    portfolio_links: linksJson,
+    email: b.email !== undefined ? String(b.email).trim() : (existing.email || ""),
+    email_notifications_enabled: b.email_notifications_enabled !== undefined ? (Number(b.email_notifications_enabled) ? 1 : 0) : (existing.email_notifications_enabled || 0),
+    timezone: b.timezone || existing.timezone || "Asia/Kolkata",
+    resume_consent: b.resume_consent !== undefined ? (b.resume_consent ? 1 : 0) : (existing.resume_consent || 0),
+    raw_resume_retention: "NONE", // Never store raw resume body by default (Phase 1 privacy rule)
+    mark_resume_upload: markResumeUpload ? 1 : 0
   });
 
-  res.json(db.prepare("SELECT * FROM profile WHERE id=1").get());
+  if (Array.isArray(b.projects)) {
+    db.prepare("DELETE FROM profile_projects WHERE profile_id=1 AND source='resume'").run();
+    const insP = db.prepare(`
+      INSERT INTO profile_projects (profile_id, title, description, tech_stack, duration, link, source, verified_by_user)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const pr of b.projects.slice(0, 12)) {
+      if (!pr || !pr.title) continue;
+      insP.run(pr.title, pr.description || "", pr.tech_stack || "", pr.duration || "", pr.link || "", pr.source || "resume", b.resume_consent ? 1 : 0);
+    }
+  }
+
+  if (Array.isArray(b.experiences)) {
+    db.prepare("DELETE FROM profile_experiences WHERE profile_id=1 AND source='resume'").run();
+    const insEx = db.prepare(`
+      INSERT INTO profile_experiences (profile_id, organization, role, duration, description, source, verified_by_user)
+      VALUES (1, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const ex of b.experiences.slice(0, 12)) {
+      if (!ex || (!ex.organization && !ex.role)) continue;
+      insEx.run(ex.organization || "Organization", ex.role || "", ex.duration || "", ex.description || "", ex.source || "resume", b.resume_consent ? 1 : 0);
+    }
+  }
+
+  if (Array.isArray(b.publications)) {
+    db.prepare("DELETE FROM profile_publications WHERE profile_id=1 AND source='resume'").run();
+    const insPub = db.prepare(`
+      INSERT INTO profile_publications (profile_id, title, venue, year, link, authors, source, verified_by_user)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const pub of b.publications.slice(0, 12)) {
+      if (!pub || !pub.title) continue;
+      insPub.run(pub.title, pub.venue || "", pub.year || "", pub.link || "", pub.authors || "", pub.source || "resume", b.resume_consent ? 1 : 0);
+    }
+  }
+
+  if (Array.isArray(b.education)) {
+    db.prepare("DELETE FROM profile_education WHERE profile_id=1 AND source='resume'").run();
+    const insEd = db.prepare(`
+      INSERT INTO profile_education (profile_id, institution, degree, branch, start_year, end_year, cgpa, source, verified_by_user)
+      VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    for (const ed of b.education.slice(0, 6)) {
+      if (!ed || !ed.institution) continue;
+      insEd.run(ed.institution, ed.degree || "", ed.branch || "", ed.start_year || "", ed.end_year || "", ed.cgpa || "", ed.source || "resume", b.resume_consent ? 1 : 0);
+    }
+  }
+
+  return getFullProfile(1);
+}
+
+app.get("/api/profile", (_, res) => {
+  res.json(getFullProfile(1));
 });
 
-// Upload and Parse PDF / Text Resume
+app.put("/api/profile", (req, res) => {
+  const updated = saveConfirmedProfileData(req.body || {});
+  res.json(updated);
+});
+
+// Upload and Parse PDF / Text Resume (Review-before-overwrite + Zero raw retention)
 app.post("/api/profile/upload-resume", async (req, res) => {
   try {
     let resumeText = "";
+    const userApiKey = req.get("X-User-AI-Key") || "";
 
     if (Buffer.isBuffer(req.body)) {
-      // Raw binary PDF buffer
       resumeText = await parsePdfBuffer(req.body);
     } else if (req.body && req.body.base64) {
-      // Base64 encoded PDF
       const cleanBase64 = String(req.body.base64).replace(/^data:application\/pdf;base64,/, "");
       const buffer = Buffer.from(cleanBase64, "base64");
       resumeText = await parsePdfBuffer(buffer);
     } else if (req.body && req.body.text) {
-      // Plain text resume
       resumeText = String(req.body.text);
     } else {
       return res.status(400).json({ error: "Please provide a PDF file (base64 or binary) or resume text." });
@@ -658,63 +1213,102 @@ app.post("/api/profile/upload-resume", async (req, res) => {
       return res.status(400).json({ error: "Could not extract sufficient text from the provided resume." });
     }
 
-    // Extract structured profile details
-    const extracted = await extractProfileFromResume(resumeText);
+    const actorKey = req.ip || "local";
+    const extracted = await extractProfileFromResume(resumeText, { db, actorKey, userApiKey });
 
-    // Persist to profile table
-    db.prepare(`
-      UPDATE profile SET
-        name = @name,
-        degree = @degree,
-        branch = @branch,
-        institution = @institution,
-        current_year = @current_year,
-        graduation_year = @graduation_year,
-        cgpa = @cgpa,
-        skills = @skills,
-        languages = @languages,
-        technical_interests = @technical_interests,
-        research_interests = @research_interests,
-        preferred_locations = @preferred_locations,
-        funding_preference = @funding_preference,
-        preferred_duration = @preferred_duration,
-        availability = @availability,
-        preferences = @preferences,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = 1
-    `).run({
-      name: extracted.name || "Student Researcher",
-      degree: extracted.degree || "B.Tech",
-      branch: extracted.branch || "Computer Science and Engineering",
-      institution: extracted.institution || "MMMUT",
-      current_year: Number(extracted.current_year) || 2,
-      graduation_year: Number(extracted.graduation_year) || 2029,
-      cgpa: parseFloat(extracted.cgpa) || 8.5,
-      skills: extracted.skills || "",
-      languages: extracted.languages || "",
-      technical_interests: extracted.technical_interests || "",
-      research_interests: extracted.research_interests || "",
-      preferred_locations: extracted.preferred_locations || "India, Remote",
-      funding_preference: extracted.funding_preference || "PRIORITIZE_PAID",
-      preferred_duration: extracted.preferred_duration || "2-3 Months",
-      availability: extracted.availability || "",
-      preferences: extracted.preferences || ""
-    });
+    // By default in Phase 1, support reviewable preview mode before overwriting profile
+    const previewOnly = Boolean(req.body && !Buffer.isBuffer(req.body) && req.body.previewOnly);
+    if (previewOnly) {
+      return res.json({
+        ok: true,
+        review_required: true,
+        extracted,
+        current_profile: getFullProfile(1),
+        raw_retention_policy: "DISCARDED_BY_DEFAULT"
+      });
+    }
 
-    const updated = db.prepare("SELECT * FROM profile WHERE id=1").get();
+    // Legacy / direct confirm path requires consent flag if explicitly passed false
+    if (req.body && !Buffer.isBuffer(req.body) && req.body.consent === false) {
+      return res.status(400).json({ error: "Explicit user consent is required to import extracted resume fields." });
+    }
 
-    // Sync reminders with new candidate status
+    const updated = saveConfirmedProfileData({ ...extracted, resume_consent: 1 }, { markResumeUpload: true });
     reminders.generateReminders();
 
     res.json({
       ok: true,
+      review_required: false,
       profile: updated,
-      extracted_preview: resumeText.slice(0, 400).trim() + "..."
+      extracted,
+      raw_retention_policy: "DISCARDED_BY_DEFAULT"
     });
   } catch (err) {
     console.error("Resume processing error:", err);
-    res.status(500).json({ error: err.message || "Failed to parse resume." });
+    res.status(400).json({ error: err.message || "Failed to parse resume." });
   }
+});
+
+// Explicit confirmation after reviewing extracted resume preview
+app.post("/api/profile/confirm-import", (req, res) => {
+  const b = req.body || {};
+  if (!b.consent) {
+    return res.status(400).json({ error: "User confirmation & consent required before importing resume profile." });
+  }
+  const updated = saveConfirmedProfileData({ ...b, resume_consent: 1 }, { markResumeUpload: true });
+  reminders.generateReminders();
+  res.json({ ok: true, profile: updated, raw_retention_policy: "DISCARDED_BY_DEFAULT" });
+});
+
+// Structured Profile Sections CRUD (projects, experiences, publications, education)
+const PROFILE_SECTION_TABLES = {
+  projects: { table: "profile_projects", cols: ["title", "description", "tech_stack", "role", "duration", "link"] },
+  experiences: { table: "profile_experiences", cols: ["organization", "role", "duration", "description"] },
+  publications: { table: "profile_publications", cols: ["title", "venue", "year", "link", "authors"] },
+  education: { table: "profile_education", cols: ["institution", "degree", "branch", "start_year", "end_year", "cgpa"] }
+};
+
+app.post("/api/profile/sections/:type", (req, res) => {
+  const meta = PROFILE_SECTION_TABLES[req.params.type];
+  if (!meta) return res.status(404).json({ error: "Unknown profile section type" });
+  const b = req.body || {};
+  const firstCol = meta.cols[0];
+  if (!b[firstCol]) return res.status(400).json({ error: `${firstCol} is required` });
+
+  const colNames = ["profile_id", ...meta.cols, "source", "verified_by_user"];
+  const placeholders = colNames.map(c => `@${c}`).join(", ");
+  const params = { profile_id: 1, source: b.source || "manual", verified_by_user: 1 };
+  for (const c of meta.cols) params[c] = b[c] || "";
+
+  const r = db.prepare(`INSERT INTO ${meta.table} (${colNames.join(", ")}) VALUES (${placeholders})`).run(params);
+  res.status(201).json(db.prepare(`SELECT * FROM ${meta.table} WHERE id=?`).get(r.lastInsertRowid));
+});
+
+app.delete("/api/profile/sections/:type/:id", (req, res) => {
+  const meta = PROFILE_SECTION_TABLES[req.params.type];
+  if (!meta) return res.status(404).json({ error: "Unknown profile section type" });
+  const r = db.prepare(`DELETE FROM ${meta.table} WHERE id=? AND profile_id=1`).run(Number(req.params.id));
+  if (!r.changes) return res.status(404).json({ error: "Item not found" });
+  res.json({ ok: true });
+});
+
+// Privacy: Export user data or Delete resume-imported records
+app.get("/api/profile/export", (_, res) => {
+  res.json({
+    exported_at: new Date().toISOString(),
+    profile: getFullProfile(1),
+    applications: all("SELECT * FROM applications"),
+    kits: all("SELECT id, opportunity_id, status, provider_model, template_version, created_at, updated_at FROM application_kits")
+  });
+});
+
+app.delete("/api/profile/resume-data", (_, res) => {
+  db.prepare("DELETE FROM profile_projects WHERE profile_id=1 AND source='resume'").run();
+  db.prepare("DELETE FROM profile_experiences WHERE profile_id=1 AND source='resume'").run();
+  db.prepare("DELETE FROM profile_publications WHERE profile_id=1 AND source='resume'").run();
+  db.prepare("DELETE FROM profile_education WHERE profile_id=1 AND source='resume'").run();
+  db.prepare("UPDATE profile SET resume_consent=0, raw_resume_retention='NONE', resume_uploaded_at=NULL WHERE id=1").run();
+  res.json({ ok: true, profile: getFullProfile(1) });
 });
 
 // 10. Automation & Scheduled Jobs (PRD Phase 10 & Section 10.10)
@@ -743,49 +1337,100 @@ app.post("/api/jobs/run", async (req, res) => {
   }
 });
 
-// 11. Configuration & API Keys
-app.get("/api/config", (_, res) => {
-  const key = process.env.GEMINI_API_KEY || "";
-  const maskedKey = key.length > 8 ? key.slice(0, 6) + "..." + key.slice(-4) : "";
+// 11. Opt-In Email Notifications via Nodemailer (Dashboard-only remains default)
+app.post("/api/notifications/test-email", rateLimit(5, 15 * 60 * 1000), async (req, res) => {
+  const profile = db.prepare("SELECT email, email_notifications_enabled, name FROM profile WHERE id=1").get() || {};
+  if (!profile.email_notifications_enabled || !profile.email) {
+    return res.status(400).json({ error: "Enable opt-in email notifications and save a valid email address in My Profile first." });
+  }
+  const result = await sendOptInNotification(db, {
+    recipientEmail: profile.email,
+    notificationType: "TEST_ALERT",
+    referenceKey: `test-${Date.now()}`,
+    subject: "Opportunity Radar — Test Deadline Notification",
+    text: `Hello ${profile.name || "Researcher"},\n\nYour opt-in Opportunity Radar email notification channel is active.\nDashboard-only remains default and no external portal/faculty emails are ever sent automatically.`
+  });
+  res.json(result);
+});
+
+app.post("/api/notifications/dispatch-digest", rateLimit(5, 15 * 60 * 1000), async (_, res) => {
+  const result = await dispatchDeadlineAlerts(db);
+  res.json(result);
+});
+
+// 12. OpenAPI Spec for Mobile App Clients (Flutter / React Native / Android)
+app.get("/api/openapi.json", (_, res) => {
   res.json({
-    hasGeminiKey: !!key,
-    maskedKey,
-    port: process.env.PORT || 3000
+    openapi: "3.0.3",
+    info: { title: "Opportunity Radar API", version: "1.0.0" },
+    servers: [{ url: "/api/v1" }],
+    paths: {
+      "/health": { get: { summary: "Service, Supabase & AI provider status" } },
+      "/opportunities": { get: { summary: "Filter & rank global opportunities" }, post: { summary: "Add opportunity" } },
+      "/opportunities/{id}/kit": { post: { summary: "Generate editable application preparation kit" } },
+      "/profile": { get: { summary: "Get structured academic profile & projects" }, put: { summary: "Update profile" } },
+      "/profile/upload-resume": { post: { summary: "Parse PDF/text resume for review without retaining raw text" } },
+      "/evaluate-internship": { post: { summary: "Audit third-party link/screenshot/text against profile" } },
+      "/applications": { get: { summary: "List tracked applications & stage history" }, post: { summary: "Create tracked application" } },
+      "/reminders": { get: { summary: "List active deadline & follow-up reminders" } }
+    }
   });
 });
 
-app.post("/api/config", (req, res) => {
+// 13. Security-Hardened Configuration & AI Provider Status
+function requireAdminForConfigWrite(req, res, next) {
+  const adminSecret = process.env.ADMIN_SECRET || "";
+  if (process.env.NODE_ENV === "production" || adminSecret) {
+    const provided = req.get("X-Admin-Secret") || (req.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+    if (!adminSecret || provided !== adminSecret) {
+      return res.status(403).json({
+        error: "Server configuration updates require ADMIN_SECRET authorization. Testers can supply their own per-session key via X-User-AI-Key."
+      });
+    }
+  }
+  next();
+}
+
+app.get("/api/config", (_, res) => {
+  const isProd = process.env.NODE_ENV === "production";
+  const key = process.env.GEMINI_API_KEY || "";
+  res.json({
+    hasGeminiKey: Boolean(key),
+    hasGroqKey: Boolean(process.env.GROQ_API_KEY),
+    hasOpenRouterKey: Boolean(process.env.OPENROUTER_API_KEY),
+    maskedKey: (!isProd && key.length > 8) ? (key.slice(0, 4) + "..." + key.slice(-4)) : "",
+    port: process.env.PORT || 3000,
+    dbBackend: dbBackendStatus.backend,
+    aiStatus: getAiProviderStatus(),
+    supportsByokHeader: "X-User-AI-Key"
+  });
+});
+
+app.post("/api/config", requireAdminForConfigWrite, (req, res) => {
   const { gemini_api_key } = req.body || {};
   if (typeof gemini_api_key === "string") {
     process.env.GEMINI_API_KEY = gemini_api_key.trim();
 
-    // Persist to .env file
-    const envPath = path.join(__dirname, ".env");
-    let envContent = "";
-    try {
-      if (fs.existsSync(envPath)) {
-        envContent = fs.readFileSync(envPath, "utf8");
+    // Only persist to local .env during local development; never mutate filesystem in production
+    if (process.env.NODE_ENV !== "production") {
+      const envPath = path.join(__dirname, ".env");
+      let envContent = "";
+      try {
+        if (fs.existsSync(envPath)) envContent = fs.readFileSync(envPath, "utf8");
+      } catch {}
+      if (/^GEMINI_API_KEY=.*$/m.test(envContent)) {
+        envContent = envContent.replace(/^GEMINI_API_KEY=.*$/m, `GEMINI_API_KEY=${process.env.GEMINI_API_KEY}`);
+      } else {
+        envContent += `\nGEMINI_API_KEY=${process.env.GEMINI_API_KEY}\n`;
       }
-    } catch {}
-
-    if (/^GEMINI_API_KEY=.*$/m.test(envContent)) {
-      envContent = envContent.replace(/^GEMINI_API_KEY=.*$/m, `GEMINI_API_KEY=${process.env.GEMINI_API_KEY}`);
-    } else {
-      envContent += `\nGEMINI_API_KEY=${process.env.GEMINI_API_KEY}\n`;
-    }
-
-    try {
-      fs.writeFileSync(envPath, envContent.trim() + "\n", "utf8");
-    } catch (err) {
-      console.warn("Could not write to .env file:", err.message);
+      try { fs.writeFileSync(envPath, envContent.trim() + "\n", "utf8"); } catch {}
     }
   }
 
-  const key = process.env.GEMINI_API_KEY || "";
   res.json({
     ok: true,
-    hasGeminiKey: !!key,
-    maskedKey: key.length > 8 ? key.slice(0, 6) + "..." + key.slice(-4) : ""
+    hasGeminiKey: Boolean(process.env.GEMINI_API_KEY),
+    aiStatus: getAiProviderStatus()
   });
 });
 
@@ -793,4 +1438,20 @@ app.post("/api/config", (req, res) => {
 app.get("*", (_, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
 
 const port = process.env.PORT || 3000;
-app.listen(port, () => console.log(`Opportunity Radar running on: http://localhost:${port}`));
+async function startServer() {
+  try {
+    dbBackendStatus = await initSupabasePersistence(db);
+  } catch (err) {
+    console.warn("Supabase startup check warning:", err.message);
+    dbBackendStatus = { enabled: false, backend: "sqlite-local", error: err.message };
+  }
+  app.listen(port, "0.0.0.0", () => {
+    console.log(`Opportunity Radar running on: http://localhost:${port} [${dbBackendStatus.backend}]`);
+  });
+}
+
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = { app, startServer };
