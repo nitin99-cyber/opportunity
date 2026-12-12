@@ -1260,11 +1260,30 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           status: "REVIEWED",
+          save_revision: true,
+          sop_draft: "USER EDITED SOP BODY",
           roadmap: kit.roadmap.map((step, i) => (i === 0 ? { ...step, done: true } : step))
         })
       })).json();
       assert.strictEqual(patchedKit2.status, "REVIEWED");
       assert.strictEqual(patchedKit2.roadmap[0].done, true);
+      assert.ok(patchedKit2.edited_sections.includes("sop"));
+
+      // Studio context + 409 edit conflict + section regen + revision restore endpoints
+      const ctxResp = await (await fetch(`${base}/api/opportunities/${opps[0].id}/studio-context?hours_per_day=3`)).json();
+      assert.strictEqual(ctxResp.constraints.hours_per_day, 3);
+      const conflictResp = await fetch(`${base}/api/kits/${kit.id}/regenerate-section`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ section: "sop", skipAi: true, confirmOverwrite: false })
+      });
+      assert.strictEqual(conflictResp.status, 409);
+      const restored = await (await fetch(`${base}/api/kits/${kit.id}/restore-revision`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ index: 0 })
+      })).json();
+      assert.ok(restored.id === kit.id && restored.revisions.length >= 1);
 
       const outreach = await (await fetch(`${base}/api/researchers/${resList[0].id}/outreach-draft`, {
         method: "POST",
@@ -1378,6 +1397,135 @@ GitHub repository github.com/nitin99-cyber/wifilogin
     assert.ok(parsed.projects[1].link.includes("github.com/nitin99-cyber/mmmut-notices"));
     assert.strictEqual(parsed.experiences.length, 2);
     assert.strictEqual(parsed.experiences[1].organization, "Hack With India (HWI), MMMUT");
+  });
+
+  // 29. Application Studio Intelligence Upgrade Tests (Phases 2-7)
+  console.log("\n[29] Application Studio Intelligence Upgrade Tests:");
+  await asyncTest("Studio Context, AI Batch/Retry/Fallback, Claim Detection, All 9 Tools & Multi-Opp Differentiation", async () => {
+    const { buildPersonalizationContext, detectUnsupportedClaims } = require("../lib/studio-context");
+    const { generateApplicationKit, regenerateKitSection } = require("../lib/kit-generator");
+    const { validateToolSection } = require("../lib/studio-tools");
+
+    // Seed verified project on profile 1 so resume/sop/questions are anchored
+    testDb.prepare("DELETE FROM profile_projects WHERE profile_id=1").run();
+    testDb.prepare(`
+      INSERT INTO profile_projects (profile_id, title, description, tech_stack, link, source, verified_by_user)
+      VALUES (1, 'MMMUT Notice Intelligence', 'Automated PDF extraction using OCR and Gemini API.', 'Node.js, OCR, Gemini API', 'https://github.com/nitin99-cyber/mmmut-notices', 'resume', 1)
+    `).run();
+
+    const oppsTwo = testDb.prepare("SELECT id, title, organization, is_international FROM opportunities ORDER BY id ASC LIMIT 2").all();
+    const oppA = oppsTwo[0];
+    const oppB = oppsTwo[1] || oppsTwo[0];
+
+    // 1 & 2: Context construction
+    const ctxA = buildPersonalizationContext(testDb, oppA.id, { constraints: { hours_per_day: 3, deadline_override: new Date(Date.now() + 5 * 86400000).toISOString().split("T")[0] } });
+    assert.ok(ctxA.student.projects.some(p => p.title === "MMMUT Notice Intelligence"));
+    assert.strictEqual(ctxA.constraints.hours_per_day, 3);
+    assert.strictEqual(ctxA.constraints.roadmap_mode, "emergency");
+
+    // 3 & 5: AI success + malformed retry
+    let callNum = 0;
+    const mockAiSuccessWithRetry = async ({ prompt }) => {
+      callNum++;
+      if (prompt.includes('"brief"') && callNum === 1) {
+        return { ok: true, provider: "gemini", model: "gemini-2.5-flash", data: { bad: true } }; // triggers 1 retry
+      }
+      if (prompt.includes('"brief"')) {
+        return {
+          ok: true,
+          provider: "gemini",
+          model: "gemini-2.5-flash",
+          data: {
+            brief: { executive_summary: `Tailored executive strategy for ${oppA.title} at ${oppA.organization} anchored on MMMUT Notice Intelligence.`, recommended_strategy: "Submit tailored CV & SOP before deadline." },
+            resume: { diagnosis: { overall_relevance: "Strong systems alignment" }, bullet_edits: [{ section: "Projects", item_title: "MMMUT Notice Intelligence", original_bullet: "OCR pipeline", suggested_bullet: "Engineered OCR + LLM extraction pipeline.", reason_for_change: "Matches automation", requirement_addressed: "Python", evidence_needed: "Repo benchmark" }] },
+            gaps: { skills: [{ skill: "Linux", category: "ALREADY_DEMONSTRATED", required_proficiency: "Intermediate", current_proficiency: "Demonstrated", evidence_supporting: "Profile", gap_severity: "LOW", why_it_matters: "Core env", priority: 3, learning_sequence: ["Review CLI"], official_resources: ["Docs"], practical_exercises: ["Bash drill"], mini_project: "CLI test", completion_criteria: "Tests pass", estimated_time: "2h" }] }
+          }
+        };
+      }
+      if (prompt.includes('"sop"')) {
+        return {
+          ok: true,
+          provider: "gemini",
+          model: "gemini-2.5-flash",
+          data: {
+            sop: { full_draft: `Personalized academic Statement of Purpose for ${oppA.title} at ${oppA.organization} highlighting MMMUT Notice Intelligence and undergraduate research readiness across systems and AI workflows.`, short_draft: `Concise motivation statement for ${oppA.title} highlighting MMMUT Notice Intelligence and systems skills.` },
+            pitch: { proposed_title: "Reproducible Workflow Automation Proposal", problem_statement: "Manual document classification bottlenecks.", methodology: "Modular evaluation pipeline." },
+            questions: { questions: [{ question: "Why join?", what_it_assesses: "Motivation", word_limit: 120, draft: "Aligned with my OCR project." }, { question: "Key project?", what_it_assesses: "Depth", word_limit: 120, draft: "Built MMMUT Notice Intelligence." }] }
+          }
+        };
+      }
+      return {
+        ok: true,
+        provider: "gemini",
+        model: "gemini-2.5-flash",
+        data: {
+          outreach: { short_email: "Short inquiry draft.", detailed_email: "Detailed inquiry draft grounded in MMMUT Notice Intelligence." },
+          roadmap: { days: [{ day: "Day 1", priority: "HIGH", estimated_hours: "3h", title: "Verify eligibility", tasks: ["Check portal"], expected_deliverable: "Checklist" }] },
+          checklist: { items: [{ id: "chk-cv", item: "Tailored CV", classification: "REQUIRED" }, { id: "chk-sop", item: "SOP", classification: "CONDITIONAL" }, { id: "chk-lor", item: "LOR", classification: "UNKNOWN" }] }
+        }
+      };
+    };
+
+    const aiKit = await generateApplicationKit(testDb, oppA.id, { aiRunner: mockAiSuccessWithRetry, constraints: { hours_per_day: 3 } });
+    assert.strictEqual(aiKit.generation_status, "AI_GENERATED");
+    assert.ok(aiKit.provider_model.includes("gemini/gemini-2.5-flash"));
+    assert.strictEqual(aiKit.generation_meta.brief.status, "AI_GENERATED");
+    assert.strictEqual(aiKit.generation_meta.brief.retries, 1);
+
+    // 4 & 19 & 20: AI failure fallback + Multi-opportunity differentiation
+    const fbKitA = await generateApplicationKit(testDb, oppA.id, {
+      aiRunner: async () => ({ ok: false, reason: "QUOTA_EXCEEDED", errors: ["Mock 429"] }),
+      constraints: { hours_per_day: 2, deadline_override: new Date(Date.now() + 4 * 86400000).toISOString().split("T")[0] }
+    });
+    const fbKitB = await generateApplicationKit(testDb, oppB.id, { skipAi: true });
+    assert.strictEqual(fbKitA.generation_status, "DETERMINISTIC_FALLBACK");
+    assert.notStrictEqual(fbKitA.tool_payloads.brief.executive_summary, fbKitB.tool_payloads.brief.executive_summary);
+    // Emergency roadmap (<7 days) respects deadline and has <= 4 days
+    assert.ok(fbKitA.roadmap.length <= 4, "Emergency plan must compress to <= days_remaining");
+    const deadlineA = fbKitA.context.constraints.deadline;
+    assert.ok(fbKitA.roadmap.every(d => !d.date || d.date <= deadlineA), "Roadmap must never schedule past deadline");
+    // Checklist classifies strictly
+    assert.ok(fbKitA.tool_payloads.checklist.some(c => ["REQUIRED", "OPTIONAL", "CONDITIONAL", "UNKNOWN"].includes(c.classification)));
+    // Pitch 15-section depth
+    assert.ok(fbKitA.tool_payloads.pitch.methodology && fbKitA.tool_payloads.pitch.evaluation_criteria.length >= 2);
+    // Outreach inquiry framing when no confirmed vacancy
+    assert.ok(fbKitA.tool_payloads.outreach.vacancy_note.includes("RESEARCH_LEAD") || fbKitA.tool_payloads.outreach.vacancy_note.includes("Confirmed"));
+
+    // 12: Word limit validator
+    const wlCheck = validateToolSection("questions", [
+      { question: "Q1", word_limit: 5, draft: "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twentyone twentytwo twentythree twentyfour twentyfive twentysix twentyseven twentyeight twentynine thirty thirtyone thirtytwo thirtythree thirtyfour thirtyfive thirtysix thirtyseven thirtyeight thirtynine forty" },
+      { question: "Q2", word_limit: 50, draft: "Short valid answer." }
+    ], ctxA);
+    assert.strictEqual(wlCheck.valid, false, "Word limit overflow must fail section validation");
+
+    // 7: Unsupported claim detector (CGPA null + invented paper reading)
+    const noCgpaCtx = { ...ctxA, student: { ...ctxA.student, cgpa: null, publications: [] } };
+    const claims = detectUnsupportedClaims("My CGPA of 9.45 and my published paper in IEEE support why I recently read your paper on X.", noCgpaCtx);
+    assert.strictEqual(claims.clean, false);
+    assert.ok(claims.warnings.length >= 2);
+
+    // 16, 17, 18: User edit preservation, 409 conflict, section regen + revision restore
+    // Simulate user editing SOP
+    testDb.prepare("UPDATE application_kits SET edited_sections_json='[\"sop\"]', sop_draft='USER CUSTOM SOP' WHERE id=?").run(fbKitA.id);
+    await assert.rejects(
+      () => regenerateKitSection(testDb, fbKitA.id, "sop", { skipAi: true, confirmOverwrite: false }),
+      /manual edits/
+    );
+    // Regenerating roadmap does NOT erase edited sop
+    testDb.prepare("UPDATE application_kits SET roadmap_json=? WHERE id=?").run(
+      JSON.stringify(fbKitA.roadmap.map((r, i) => (i === 0 ? { ...r, done: true } : r))),
+      fbKitA.id
+    );
+    const updatedRm = await regenerateKitSection(testDb, fbKitA.id, "roadmap", { skipAi: true, confirmOverwrite: true });
+    assert.strictEqual(updatedRm.sop_draft, "USER CUSTOM SOP");
+    assert.ok(updatedRm.revisions.length >= 1, "Previous section snapshot preserved in revisions");
+
+    // 6: Missing profile projects yields AWAITING_USER_INFO cleanly without fabricating projects
+    testDb.prepare("DELETE FROM profile_projects WHERE profile_id=1").run();
+    testDb.prepare("DELETE FROM profile_experiences WHERE profile_id=1").run();
+    const emptyProjKit = await generateApplicationKit(testDb, oppA.id, { skipAi: true });
+    assert.strictEqual(emptyProjKit.generation_status, "AWAITING_USER_INFO");
+    assert.ok(emptyProjKit.tool_payloads.resume.missing_evidence_plan.some(m => m.what_is_absent.includes("No saved projects")));
   });
 
   console.log("\n==========================================");
