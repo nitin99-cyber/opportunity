@@ -629,6 +629,14 @@ async function runTests() {
   });
 
   await asyncTest("evaluateExternalInternship verifies third-party IIT post, enriches from catalog & recommends suitable", async () => {
+    testDb.prepare(`
+      UPDATE profile SET
+        name='Test Student', degree='B.Tech', branch='Computer Science and Engineering',
+        institution='MMMUT', current_year=2, graduation_year=2029, cgpa=8.5,
+        skills='C, C++, Python, JavaScript, Linux, Git, SQL, Network Security',
+        country='India', passport_held=1, preferred_locations='India, Remote'
+      WHERE id=1
+    `).run();
     const report = await evaluateExternalInternship(testDb, {
       url: "https://careers360.com/articles/iit-kanpur-surge-internship",
       description: "IIT Kanpur SURGE Summer Internship 2027 in Computer Science, Python, C++, Linux, Network Security. Eligible: 2nd year B.Tech CSE with CGPA 7.5."
@@ -1153,17 +1161,26 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
 
   // 26. Express HTTP Route Integration Tests (Isolated Ephemeral Server)
   console.log("\n[26] Express HTTP API Integration Tests:");
-  await asyncTest("End-to-end HTTP lifecycle: profile, explorer, dedup, kits, applied gate, researchers", async () => {
+  await asyncTest("End-to-end HTTP lifecycle: auth gating, profile, explorer, dedup, kits, applied gate, researchers", async () => {
     const fs = require("fs");
     const httpDbPath = path.join(__dirname, "test-http-radar.db");
-    try { fs.unlinkSync(httpDbPath); } catch {}
+    const httpAuthPath = path.join(__dirname, "test-http-auth.db");
+    const tenantsDir = path.join(__dirname, "tenants");
+    for (const p of [httpDbPath, httpAuthPath]) {
+      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(p + ext); } catch {} }
+    }
+    try { fs.rmSync(tenantsDir, { recursive: true, force: true }); } catch {}
 
     const prevDbEnv = process.env.RADAR_DB_PATH;
+    const prevAuthEnv = process.env.RADAR_AUTH_DB_PATH;
     const prevSchedEnv = process.env.DISABLE_BACKGROUND_SCHEDULER;
     const prevSupa = process.env.DATABASE_URL;
+    const prevSmtpHost = process.env.SMTP_HOST;
     process.env.RADAR_DB_PATH = httpDbPath;
+    process.env.RADAR_AUTH_DB_PATH = httpAuthPath;
     process.env.DISABLE_BACKGROUND_SCHEDULER = "true";
     process.env.DATABASE_URL = "";
+    process.env.SMTP_HOST = "";
 
     let server;
     try {
@@ -1181,18 +1198,37 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.strictEqual(v1.ok, true);
       assert.strictEqual(v1.apiVersion, "1.0");
 
-      const opps = await (await fetch(`${base}/api/opportunities?region=Worldwide&funding=FULLY_FUNDED_PREFERRED&season=Summer+2027`)).json();
+      // Private API routes require authentication
+      const unauthApps = await fetch(`${base}/api/applications`);
+      assert.strictEqual(unauthApps.status, 401);
+
+      // Setup owner account and capture session cookie
+      const setupRes = await fetch(`${base}/api/auth/setup-owner`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Test Owner", email: "owner@test.local", password: "TestPassword123!" })
+      });
+      assert.strictEqual(setupRes.status, 201);
+      const rawCookie = (setupRes.headers.get("set-cookie") || "").split(";")[0];
+      assert.ok(rawCookie.startsWith("radar_session="), "Setup owner must set radar_session cookie");
+
+      const authFetch = (url, opts = {}) => fetch(url, {
+        ...opts,
+        headers: { ...(opts.headers || {}), Cookie: rawCookie }
+      });
+
+      const opps = await (await authFetch(`${base}/api/opportunities?region=Worldwide&funding=FULLY_FUNDED_PREFERRED&season=Summer+2027`)).json();
       assert.ok(Array.isArray(opps) && opps.length >= 1);
       const targetOpp = opps[0];
 
       // Duplicate POST /api/opportunities deduplicates via canonical_url
-      const post1 = await fetch(`${base}/api/opportunities`, {
+      const post1 = await authFetch(`${base}/api/opportunities`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "Custom Test Lab", organization: "IIT Madras", official_url: "https://sfp.iitm.ac.in/custom-lab?utm_source=x", season: "Summer 2027" })
       });
       assert.strictEqual(post1.status, 201);
-      const post2 = await fetch(`${base}/api/opportunities`, {
+      const post2 = await authFetch(`${base}/api/opportunities`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: "Custom Test Lab", organization: "IIT Madras", official_url: "http://www.sfp.iitm.ac.in/custom-lab/", season: "Summer 2027" })
@@ -1201,17 +1237,17 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.strictEqual(post2Json.deduplicated, true);
 
       // Save -> idempotent INTERESTED application
-      await fetch(`${base}/api/opportunities/${targetOpp.id}`, {
+      await authFetch(`${base}/api/opportunities/${targetOpp.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ saved: 1 })
       });
-      const apps1 = await (await fetch(`${base}/api/applications`)).json();
+      const apps1 = await (await authFetch(`${base}/api/applications`)).json();
       const tracked = apps1.find(a => a.opportunity_id === targetOpp.id);
       assert.ok(tracked && tracked.status === "INTERESTED");
 
       // Explicit kit generation & checklist persistence
-      const kitResp = await fetch(`${base}/api/opportunities/${targetOpp.id}/kit`, {
+      const kitResp = await authFetch(`${base}/api/opportunities/${targetOpp.id}/kit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skipAi: true })
@@ -1221,7 +1257,7 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.ok(kit.id && kit.resume_diffs.length >= 1);
 
       kit.checklist[0].done = true;
-      const patchedKit = await (await fetch(`${base}/api/kits/${kit.id}`, {
+      const patchedKit = await (await authFetch(`${base}/api/kits/${kit.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ checklist: kit.checklist, status: "REVIEWED" })
@@ -1230,14 +1266,14 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.strictEqual(patchedKit.checklist[0].done, true);
 
       // APPLIED gate requires user_confirmed_submission
-      const unconfirmedApply = await fetch(`${base}/api/applications/${tracked.id}`, {
+      const unconfirmedApply = await authFetch(`${base}/api/applications/${tracked.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: "APPLIED" })
       });
       assert.strictEqual(unconfirmedApply.status, 400);
 
-      const confirmedApply = await (await fetch(`${base}/api/applications/${tracked.id}`, {
+      const confirmedApply = await (await authFetch(`${base}/api/applications/${tracked.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: "APPLIED", user_confirmed_submission: true })
@@ -1247,17 +1283,17 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.strictEqual(confirmedApply.submitted_kit_id, kit.id);
 
       // Explorer country, eligibility, verification & partial funding filters
-      const countryFiltered = await (await fetch(`${base}/api/opportunities?season=ALL&funding=ALL&country=India`)).json();
+      const countryFiltered = await (await authFetch(`${base}/api/opportunities?season=ALL&funding=ALL&country=India`)).json();
       assert.ok(countryFiltered.length >= 1 && countryFiltered.every(o => (o.country || "").toLowerCase().includes("india")));
-      const eligFiltered = await (await fetch(`${base}/api/opportunities?season=ALL&funding=ALL&eligibility=INELIGIBLE`)).json();
+      const eligFiltered = await (await authFetch(`${base}/api/opportunities?season=ALL&funding=ALL&eligibility=INELIGIBLE`)).json();
       assert.ok(eligFiltered.every(o => o.eligibility_status === "INELIGIBLE"));
 
       // Researcher linking, sync-links & outreach draft
-      const resList = await (await fetch(`${base}/api/researchers`)).json();
+      const resList = await (await authFetch(`${base}/api/researchers`)).json();
       assert.ok(resList.length >= 1);
-      const syncRes = await (await fetch(`${base}/api/researchers/sync-links`, { method: "POST" })).json();
+      const syncRes = await (await authFetch(`${base}/api/researchers/sync-links`, { method: "POST" })).json();
       assert.strictEqual(syncRes.ok, true);
-      const patchedKit2 = await (await fetch(`${base}/api/kits/${kit.id}`, {
+      const patchedKit2 = await (await authFetch(`${base}/api/kits/${kit.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1272,22 +1308,22 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.ok(patchedKit2.edited_sections.includes("sop"));
 
       // Studio context + 409 edit conflict + section regen + revision restore endpoints
-      const ctxResp = await (await fetch(`${base}/api/opportunities/${opps[0].id}/studio-context?hours_per_day=3`)).json();
+      const ctxResp = await (await authFetch(`${base}/api/opportunities/${opps[0].id}/studio-context?hours_per_day=3`)).json();
       assert.strictEqual(ctxResp.constraints.hours_per_day, 3);
-      const conflictResp = await fetch(`${base}/api/kits/${kit.id}/regenerate-section`, {
+      const conflictResp = await authFetch(`${base}/api/kits/${kit.id}/regenerate-section`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ section: "sop", skipAi: true, confirmOverwrite: false })
       });
       assert.strictEqual(conflictResp.status, 409);
-      const restored = await (await fetch(`${base}/api/kits/${kit.id}/restore-revision`, {
+      const restored = await (await authFetch(`${base}/api/kits/${kit.id}/restore-revision`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ index: 0 })
       })).json();
       assert.ok(restored.id === kit.id && restored.revisions.length >= 1);
 
-      const outreach = await (await fetch(`${base}/api/researchers/${resList[0].id}/outreach-draft`, {
+      const outreach = await (await authFetch(`${base}/api/researchers/${resList[0].id}/outreach-draft`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skipAi: true })
@@ -1296,21 +1332,26 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
       assert.ok(outreach.draft.includes("DO NOT SEND AUTOMATICALLY"));
 
       // Profile update dynamically recalculates eligibility
-      await fetch(`${base}/api/profile`, {
+      await authFetch(`${base}/api/profile`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ degree: "B.Tech", branch: "Civil Engineering", current_year: 1, cgpa: 6.0, country: "United States" })
       });
-      const recalcOpps = await (await fetch(`${base}/api/opportunities?season=ALL&funding=ALL`)).json();
+      const recalcOpps = await (await authFetch(`${base}/api/opportunities?season=ALL&funding=ALL`)).json();
       const sfpOpp = recalcOpps.find(o => o.title.includes("Summer Fellowship Programme"));
       assert.strictEqual(sfpOpp.eligibility_status, "INELIGIBLE");
     } finally {
       if (server) await new Promise(r => server.close(r));
       delete require.cache[require.resolve("../server")];
       if (prevDbEnv === undefined) delete process.env.RADAR_DB_PATH; else process.env.RADAR_DB_PATH = prevDbEnv;
+      if (prevAuthEnv === undefined) delete process.env.RADAR_AUTH_DB_PATH; else process.env.RADAR_AUTH_DB_PATH = prevAuthEnv;
       if (prevSchedEnv === undefined) delete process.env.DISABLE_BACKGROUND_SCHEDULER; else process.env.DISABLE_BACKGROUND_SCHEDULER = prevSchedEnv;
       if (prevSupa !== undefined) process.env.DATABASE_URL = prevSupa;
-      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(httpDbPath + ext); } catch {} }
+      if (prevSmtpHost === undefined) delete process.env.SMTP_HOST; else process.env.SMTP_HOST = prevSmtpHost;
+      for (const p of [httpDbPath, httpAuthPath]) {
+        for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(p + ext); } catch {} }
+      }
+      try { fs.rmSync(tenantsDir, { recursive: true, force: true }); } catch {}
     }
   });
 
@@ -1651,14 +1692,23 @@ GitHub repository github.com/nitin99-cyber/wifilogin
     assert.ok(fs.existsSync(path.join(__dirname, "..", "public", "icon.svg")));
 
     const httpDbPath = path.join(__dirname, "test-http-outreach.db");
-    for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(httpDbPath + ext); } catch {} }
+    const httpAuthPath = path.join(__dirname, "test-http-outreach-auth.db");
+    const tenantsDir = path.join(__dirname, "tenants");
+    for (const p of [httpDbPath, httpAuthPath]) {
+      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(p + ext); } catch {} }
+    }
+    try { fs.rmSync(tenantsDir, { recursive: true, force: true }); } catch {}
 
     const prevDbEnv = process.env.RADAR_DB_PATH;
+    const prevAuthEnv = process.env.RADAR_AUTH_DB_PATH;
     const prevSchedEnv = process.env.DISABLE_BACKGROUND_SCHEDULER;
     const prevSupa = process.env.DATABASE_URL;
+    const prevSmtpHost = process.env.SMTP_HOST;
     process.env.RADAR_DB_PATH = httpDbPath;
+    process.env.RADAR_AUTH_DB_PATH = httpAuthPath;
     process.env.DISABLE_BACKGROUND_SCHEDULER = "true";
     process.env.DATABASE_URL = "";
+    process.env.SMTP_HOST = "";
 
     let server;
     try {
@@ -1669,12 +1719,24 @@ GitHub repository github.com/nitin99-cyber/wifilogin
       });
       const base = `http://127.0.0.1:${server.address().port}`;
 
+      const setupRes = await fetch(`${base}/api/auth/setup-owner`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Outreach Owner", email: "owner2@test.local", password: "TestPassword123!" })
+      });
+      assert.strictEqual(setupRes.status, 201);
+      const ownerCookie = (setupRes.headers.get("set-cookie") || "").split(";")[0];
+      const authFetch = (url, opts = {}) => fetch(url, {
+        ...opts,
+        headers: { ...(opts.headers || {}), Cookie: ownerCookie }
+      });
+
       // Launchers endpoint
-      const lRes = await (await fetch(`${base}/api/discovery/launchers`)).json();
+      const lRes = await (await authFetch(`${base}/api/discovery/launchers`)).json();
       assert.ok(Array.isArray(lRes.launchers) && lRes.launchers.length >= 5);
 
       // Prepare weekly 10 startups
-      const prep = await (await fetch(`${base}/api/outreach/prepare-weekly`, {
+      const prep = await (await authFetch(`${base}/api/outreach/prepare-weekly`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ skipAi: true })
@@ -1685,7 +1747,7 @@ GitHub repository github.com/nitin99-cyber/wifilogin
 
       // Mark one startup SENT -> increments sentCount and creates follow-up reminder
       const firstTarget = prep.targets[0];
-      const patchRes = await (await fetch(`${base}/api/outreach/${firstTarget.id}`, {
+      const patchRes = await (await authFetch(`${base}/api/outreach/${firstTarget.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: "SENT", channel: "LINKEDIN", contact_email: "cto@startup.io" })
@@ -1694,8 +1756,65 @@ GitHub repository github.com/nitin99-cyber/wifilogin
       assert.strictEqual(patchRes.target.contact_email, "cto@startup.io");
 
       // Digest preview endpoint
-      const preview = await (await fetch(`${base}/api/notifications/digest-preview`)).json();
+      const preview = await (await authFetch(`${base}/api/notifications/digest-preview`)).json();
       assert.ok(preview.subject && preview.html && preview.outreach.sentCount === 1);
+
+      // Access request -> triggers owner mail alert + approval + strict tenant isolation
+      const nodemailer = require("nodemailer");
+      const origCreateTransport = nodemailer.createTransport;
+      const prevSmtpUser = process.env.SMTP_USER;
+      const prevSmtpPass = process.env.SMTP_PASS;
+      const alertMails = [];
+      nodemailer.createTransport = () => ({
+        sendMail: async (opts) => { alertMails.push(opts); return { messageId: `http-alert-${alertMails.length}` }; }
+      });
+      process.env.SMTP_HOST = "smtp.mock.local";
+      process.env.SMTP_USER = "alerts@mock.local";
+      process.env.SMTP_PASS = "mock-pass";
+      let reqAccJson;
+      try {
+        const reqAcc = await fetch(`${base}/api/auth/request-access`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: "guest@test.local", name: "Guest Student", note: "Summer 2027" })
+        });
+        assert.strictEqual(reqAcc.status, 201);
+        reqAccJson = await reqAcc.json();
+      } finally {
+        nodemailer.createTransport = origCreateTransport;
+        process.env.SMTP_HOST = "";
+        if (prevSmtpUser === undefined) delete process.env.SMTP_USER; else process.env.SMTP_USER = prevSmtpUser;
+        if (prevSmtpPass === undefined) delete process.env.SMTP_PASS; else process.env.SMTP_PASS = prevSmtpPass;
+      }
+      assert.strictEqual(reqAccJson.alertSent, true, "Access request must trigger mail alert to owner");
+      assert.strictEqual(alertMails.length, 1);
+      assert.strictEqual(alertMails[0].to, "owner2@test.local");
+      assert.ok(alertMails[0].text.includes("guest@test.local"));
+
+      const notifLogs = await (await authFetch(`${base}/api/notifications/logs`)).json();
+      assert.ok(notifLogs.some(l => l.notification_type === "ACCESS_REQUEST_ALERT" && l.status === "SENT"));
+
+      const adminList = await (await authFetch(`${base}/api/admin/access-requests`)).json();
+      assert.strictEqual(adminList.requests.length, 1);
+      assert.strictEqual(adminList.requests[0].email, "guest@test.local");
+
+      const approveRes = await (await authFetch(`${base}/api/admin/access-requests/${adminList.requests[0].id}/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      })).json();
+      assert.strictEqual(approveRes.ok, true);
+      assert.ok(approveRes.tempPassword);
+
+      const guestLogin = await fetch(`${base}/api/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "guest@test.local", password: approveRes.tempPassword })
+      });
+      assert.strictEqual(guestLogin.status, 200);
+      const guestCookie = (guestLogin.headers.get("set-cookie") || "").split(";")[0];
+      const guestApps = await (await fetch(`${base}/api/applications`, { headers: { Cookie: guestCookie } })).json();
+      assert.strictEqual(guestApps.length, 0, "Approved user workspace must start isolated with zero owner applications");
 
       // PWA manifest served over HTTP
       const manifestRes = await fetch(`${base}/manifest.json`);
@@ -1706,9 +1825,117 @@ GitHub repository github.com/nitin99-cyber/wifilogin
       if (server) await new Promise(r => server.close(r));
       delete require.cache[require.resolve("../server")];
       if (prevDbEnv === undefined) delete process.env.RADAR_DB_PATH; else process.env.RADAR_DB_PATH = prevDbEnv;
+      if (prevAuthEnv === undefined) delete process.env.RADAR_AUTH_DB_PATH; else process.env.RADAR_AUTH_DB_PATH = prevAuthEnv;
       if (prevSchedEnv === undefined) delete process.env.DISABLE_BACKGROUND_SCHEDULER; else process.env.DISABLE_BACKGROUND_SCHEDULER = prevSchedEnv;
       if (prevSupa !== undefined) process.env.DATABASE_URL = prevSupa;
-      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(httpDbPath + ext); } catch {} }
+      if (prevSmtpHost === undefined) delete process.env.SMTP_HOST; else process.env.SMTP_HOST = prevSmtpHost;
+      for (const p of [httpDbPath, httpAuthPath]) {
+        for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(p + ext); } catch {} }
+      }
+      try { fs.rmSync(tenantsDir, { recursive: true, force: true }); } catch {}
+    }
+  });
+
+  // 31. Access Request Owner Email Alert & Supabase Hydration Resilience Tests
+  console.log("\n[31] Access Request Mail Alert & Supabase Hydration Tests:");
+  await asyncTest("sendAccessRequestAlert emails owner immediately (even if digest opt-in is off) and deduplicates repeats", async () => {
+    const { sendAccessRequestAlert } = require("../lib/mailer");
+    testDb.prepare("UPDATE profile SET email_notifications_enabled=0 WHERE id=1").run();
+
+    const sentEmails = [];
+    const mockTransport = {
+      sendMail: async (opts) => { sentEmails.push(opts); return { messageId: `alert-${sentEmails.length}` }; }
+    };
+
+    const res1 = await sendAccessRequestAlert(testDb, {
+      requesterEmail: "newuser@college.edu",
+      requesterName: "Aarav Sharma",
+      note: "Applying for Summer 2027",
+      requestId: 42,
+      ownerEmail: "owner@nitindeep.in",
+      ownerName: "Nitin Deep",
+      appUrl: "https://opportunity-radar.onrender.com",
+      referenceKey: "access-req-42-first",
+      transportOverride: mockTransport
+    });
+    assert.strictEqual(res1.sent, true);
+    assert.strictEqual(sentEmails.length, 1);
+    assert.strictEqual(sentEmails[0].to, "owner@nitindeep.in");
+    assert.ok(sentEmails[0].subject.includes("Aarav Sharma"));
+    assert.ok(sentEmails[0].text.includes("newuser@college.edu"));
+    assert.ok(sentEmails[0].html.includes("https://opportunity-radar.onrender.com/dashboard/settings"));
+
+    const resDup = await sendAccessRequestAlert(testDb, {
+      requesterEmail: "newuser@college.edu",
+      requesterName: "Aarav Sharma",
+      note: "Applying for Summer 2027",
+      requestId: 42,
+      ownerEmail: "owner@nitindeep.in",
+      ownerName: "Nitin Deep",
+      appUrl: "https://opportunity-radar.onrender.com",
+      referenceKey: "access-req-42-first",
+      transportOverride: mockTransport
+    });
+    assert.strictEqual(resDup.sent, false);
+    assert.strictEqual(resDup.reason, "ALREADY_SENT_DEDUP");
+    assert.strictEqual(sentEmails.length, 1);
+  });
+
+  await asyncTest("hydrateFromSupabase cleanly replaces seed rows without UNIQUE conflicts and restores applications", async () => {
+    const fs = require("fs");
+    const { hydrateFromSupabase, DURABLE_TABLES } = require("../lib/postgres");
+    const hydDbPath = path.join(__dirname, "test-hydrate.db");
+    for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(hydDbPath + ext); } catch {} }
+    const hydDb = initDb(hydDbPath);
+    try {
+      setupSchema(hydDb);
+      seedDatabase(hydDb);
+      // Simulate conflicting seed ID vs remote source ID and stale local reminder
+      hydDb.prepare("INSERT INTO reminders (title, reminder_type, due_date, reference_id, reference_type) VALUES ('Stale Local', 'DEADLINE', '2027-01-01', 1, 'opportunity')").run();
+
+      const remoteRows = {
+        organizations: hydDb.prepare("SELECT * FROM organizations").all(),
+        sources: hydDb.prepare("SELECT * FROM sources").all().map((s, idx) => ({ ...s, id: idx + 1000 })), // shifted IDs!
+        opportunities: hydDb.prepare("SELECT * FROM opportunities").all(),
+        profile: [{ ...hydDb.prepare("SELECT * FROM profile WHERE id=1").get(), name: "Nitin Live", email: "nitin@live.test" }],
+        applications: [{
+          id: 99,
+          opportunity_id: 1,
+          status: "APPLIED",
+          applied_date: "2026-12-19",
+          follow_up_date: "2027-01-02",
+          notes: "Migrated app",
+          portal_login_info: "",
+          submitted_kit_id: null,
+          submitted_snapshot_json: "{}",
+          created_at: new Date(),
+          updated_at: new Date()
+        }],
+        reminders: []
+      };
+
+      const mockPg = {
+        query: async (sql) => {
+          if (sql.includes("COUNT(*)::int")) {
+            if (sql.includes("FROM opportunities")) return { rows: [{ cnt: remoteRows.opportunities.length }] };
+            if (sql.includes("FROM applications")) return { rows: [{ cnt: 1 }] };
+            return { rows: [{ cnt: 0 }] };
+          }
+          for (const t of DURABLE_TABLES) {
+            if (sql.includes(`FROM ${t} `)) return { rows: remoteRows[t] || [] };
+          }
+          return { rows: [] };
+        }
+      };
+
+      const status = await hydrateFromSupabase(hydDb, mockPg);
+      assert.strictEqual(status.hydrated, true);
+      assert.strictEqual(hydDb.prepare("SELECT name FROM profile WHERE id=1").get().name, "Nitin Live");
+      assert.strictEqual(hydDb.prepare("SELECT COUNT(*) AS c FROM applications").get().c, 1);
+      assert.strictEqual(hydDb.prepare("SELECT COUNT(*) AS c FROM reminders").get().c, 0);
+    } finally {
+      hydDb.close();
+      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(hydDbPath + ext); } catch {} }
     }
   });
 
