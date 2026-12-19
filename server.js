@@ -1010,6 +1010,13 @@ app.get("/api/discovery/queries", (_, res) => {
   res.json(discovery.getQueries());
 });
 
+app.get("/api/discovery/launchers", (_, res) => {
+  const profile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  res.json({
+    launchers: buildPersonalizedSearchLaunchers(profile, db)
+  });
+});
+
 app.get("/api/discovery/urls", (req, res) => {
   const status = req.query.status ? String(req.query.status) : null;
   const rows = status
