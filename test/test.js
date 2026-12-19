@@ -76,6 +76,8 @@ async function runTests() {
 
   // 2. Database & Schema
   console.log("\n[2] Database & Schema Tests:");
+  const fsSync = require("fs");
+  for (const ext of ["", "-wal", "-shm"]) { try { fsSync.unlinkSync(path.join(__dirname, "test-radar.db" + ext)); } catch {} }
   const testDb = initDb(path.join(__dirname, "test-radar.db"));
   test("Setup schema runs cleanly with global columns and funding tables", () => {
     setupSchema(testDb);
@@ -1161,7 +1163,7 @@ $g.Dispose(); $bmp.Dispose(); $ms.Dispose()
     const prevSupa = process.env.DATABASE_URL;
     process.env.RADAR_DB_PATH = httpDbPath;
     process.env.DISABLE_BACKGROUND_SCHEDULER = "true";
-    delete process.env.DATABASE_URL;
+    process.env.DATABASE_URL = "";
 
     let server;
     try {
