@@ -138,6 +138,16 @@ export async function renderDashProfile(root) {
       tabHtml = `
         <form id="prof-save-form" class="grid-2" style="gap:14px;">
           <div class="field"><label>Preferred Countries &amp; Cities</label><input class="input" name="preferred_locations" value="${esc(p.preferred_locations || "")}"></div>
+          <div class="field"><label>Target Roles (used for LinkedIn, MNC &amp; Startup search)</label><input class="input" name="target_roles" value="${esc(p.target_roles || "Software Engineering Intern, Backend Intern, AI/ML Intern")}"></div>
+          <div class="field"><label>Target Company Focus</label>
+            <select class="select" name="target_company_types">
+              <option value="ALL" ${(p.target_company_types || "ALL") === "ALL" ? "selected" : ""}>All (Tech MNCs + Startups + Research)</option>
+              <option value="TECH_MNC" ${p.target_company_types === "TECH_MNC" ? "selected" : ""}>Tech MNCs &amp; Big Tech</option>
+              <option value="STARTUP" ${p.target_company_types === "STARTUP" ? "selected" : ""}>Startups &amp; Product Companies</option>
+              <option value="ACADEMIC" ${p.target_company_types === "ACADEMIC" ? "selected" : ""}>IIT / NIT / Gov / Global Research</option>
+            </select>
+          </div>
+          <div class="field"><label>Weekly Startup Outreach Goal</label><input class="input" type="number" min="1" max="50" name="weekly_outreach_goal" value="${esc(p.weekly_outreach_goal || 10)}"></div>
           <div class="field"><label>Target Season</label><input class="input" name="target_season" value="${esc(p.target_season || "Summer 2027")}"></div>
           <div class="field"><label>Preferred Duration</label><input class="input" name="preferred_duration" value="${esc(p.preferred_duration || "")}"></div>
           <div class="field"><label>Availability Dates</label><input class="input" name="availability" value="${esc(p.availability || "")}"></div>
