@@ -47,11 +47,25 @@ export async function renderDashSettings(root) {
             <label>Channel</label>
             <select class="select" id="set-email-optin">
               <option value="0" ${!prof.email_notifications_enabled ? "selected" : ""}>Dashboard-Only (Default)</option>
-              <option value="1" ${prof.email_notifications_enabled ? "selected" : ""}>Opt-In Email Deadline Alerts</option>
+              <option value="1" ${prof.email_notifications_enabled ? "selected" : ""}>Opt-In Personalized Email Alerts</option>
             </select>
+          </div>
+          <div class="field">
+            <label>Digest Frequency &amp; Match Threshold</label>
+            <div class="grid-2" style="gap:8px;">
+              <select class="select" id="set-email-freq">
+                <option value="DAILY" ${prof.email_digest_frequency === "DAILY" ? "selected" : ""}>Daily Digest</option>
+                <option value="WEEKLY" ${(prof.email_digest_frequency || "WEEKLY") === "WEEKLY" ? "selected" : ""}>Weekly Digest</option>
+                <option value="OFF" ${prof.email_digest_frequency === "OFF" ? "selected" : ""}>Off</option>
+              </select>
+              <select class="select" id="set-email-minscore">
+                ${[50, 60, 70, 80].map(v => `<option value="${v}" ${Number(prof.email_min_match_score ?? 60) === v ? "selected" : ""}>${v}%+ Fit</option>`).join("")}
+              </select>
+            </div>
           </div>
           <div class="row-wrap">
             <button type="button" class="btn btn-primary btn-xs" id="set-save-notif">Save Notification Settings</button>
+            <button type="button" class="btn btn-secondary btn-xs" id="set-send-digest">Send Personalized Digest</button>
             <button type="button" class="btn btn-secondary btn-xs" id="set-test-email">Send Test Alert</button>
           </div>
         </article>
@@ -128,11 +142,22 @@ export async function renderDashSettings(root) {
         method: "PUT",
         body: JSON.stringify({
           email: root.querySelector("#set-email").value.trim(),
-          email_notifications_enabled: Number(root.querySelector("#set-email-optin").value)
+          email_notifications_enabled: Number(root.querySelector("#set-email-optin").value),
+          email_digest_frequency: root.querySelector("#set-email-freq").value,
+          email_min_match_score: Number(root.querySelector("#set-email-minscore").value)
         })
       });
       showToast("Notification settings saved");
       renderDashSettings(root);
+    };
+
+    root.querySelector("#set-send-digest").onclick = async () => {
+      try {
+        const res = await api("/api/notifications/send-personalized", { method: "POST", body: JSON.stringify({ force: true }) });
+        showToast(res.sent ? `Personalized digest sent (${res.matchesCount} matches)` : `Skipped: ${res.reason || "SMTP not configured"}`);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     };
 
     root.querySelector("#set-test-email").onclick = async () => {
