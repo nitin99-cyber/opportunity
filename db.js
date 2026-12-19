@@ -74,6 +74,7 @@ function initDb(customPath) {
   const dbPath = customPath || process.env.RADAR_DB_PATH || path.join(__dirname, "data", "radar.db");
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
+  db.pragma("busy_timeout = 8000");
   db.pragma("journal_mode = WAL");
   return db;
 }
