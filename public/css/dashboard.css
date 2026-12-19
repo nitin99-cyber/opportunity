@@ -395,8 +395,12 @@
   animation: fadeSlideUp var(--dur-enter) var(--ease-out);
 }
 
-/* Mobile Sidebar Overlay */
+/* Mobile Sidebar Overlay & Bottom Navigation */
 .sidebar-mobile-backdrop {
+  display: none;
+}
+
+.mobile-bottom-nav {
   display: none;
 }
 
@@ -450,5 +454,42 @@
   }
   .kanban-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .app-content {
+    padding-bottom: calc(84px + env(safe-area-inset-bottom, 0px));
+  }
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 50;
+    background: var(--surface-card);
+    border-top: 1px solid var(--border);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom, 0px));
+    box-shadow: 0 -4px 16px rgba(24, 28, 28, 0.08);
+  }
+  .mobile-nav-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    padding: 6px 2px;
+    min-height: 44px;
+    border-radius: var(--radius);
+    cursor: pointer;
+  }
+  .mobile-nav-btn.active {
+    color: var(--primary);
+    background: var(--verified-bg);
+    font-weight: 600;
   }
 }
