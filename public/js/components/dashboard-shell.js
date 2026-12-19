@@ -17,6 +17,7 @@ const SIDEBAR_GROUPS = [
   {
     title: "APPLICATION MANAGEMENT",
     items: [
+      { path: "/dashboard/outreach", label: "Startup Outreach", icon: ICON.send(), badgeKey: "outreach" },
       { path: "/dashboard/applications", label: "My Applications", icon: ICON.kanban(), badgeKey: "apps" },
       { path: "/dashboard/application-studio", label: "Application Studio", icon: ICON.sparkles() },
       { path: "/dashboard/interview-prep", label: "Interview Preparation", icon: ICON.mic() }
@@ -44,6 +45,7 @@ const PAGE_LABELS = {
   "/dashboard/verify": "Verify Link & Photo",
   "/dashboard/my-opportunities": "My Opportunities",
   "/dashboard/researchers": "Researchers & Labs",
+  "/dashboard/outreach": "Weekly Startup Outreach",
   "/dashboard/applications": "My Applications",
   "/dashboard/application-studio": "Application Studio",
   "/dashboard/interview-prep": "Interview Preparation",
@@ -60,6 +62,7 @@ export function renderDashboardShell(activePath, contentHtml) {
     opps: stats.opportunities ?? "",
     saved: stats.saved ?? "",
     apps: stats.applications ?? "",
+    outreach: stats.outreachGoal ? `${stats.outreachSentThisWeek ?? 0}/${stats.outreachGoal}` : "",
     notifs: stats.activeReminders ?? ""
   };
   const currentLabel = PAGE_LABELS[activePath] || "Dashboard";
@@ -149,6 +152,25 @@ export function renderDashboardShell(activePath, contentHtml) {
 
         <main class="app-content" id="dash-main-content">${contentHtml}</main>
       </div>
+
+      <!-- Mobile Bottom Thumb Bar (<= 820px) -->
+      <nav class="mobile-bottom-nav" aria-label="Mobile Quick Navigation">
+        <button type="button" class="mobile-nav-btn ${activePath === "/dashboard" ? "active" : ""}" data-dash-nav="/dashboard">
+          ${ICON.home("sm")}<span>Home</span>
+        </button>
+        <button type="button" class="mobile-nav-btn ${activePath === "/dashboard/explore" ? "active" : ""}" data-dash-nav="/dashboard/explore">
+          ${ICON.compass("sm")}<span>Explore</span>
+        </button>
+        <button type="button" class="mobile-nav-btn ${activePath === "/dashboard/outreach" ? "active" : ""}" data-dash-nav="/dashboard/outreach">
+          ${ICON.send("sm")}<span>${badges.outreach || "Outreach"}</span>
+        </button>
+        <button type="button" class="mobile-nav-btn ${activePath === "/dashboard/applications" ? "active" : ""}" data-dash-nav="/dashboard/applications">
+          ${ICON.kanban("sm")}<span>Apps</span>
+        </button>
+        <button type="button" class="mobile-nav-btn ${activePath === "/dashboard/notifications" ? "active" : ""}" data-dash-nav="/dashboard/notifications">
+          ${ICON.bell("sm")}<span>Alerts</span>
+        </button>
+      </nav>
     </div>
   `;
 }
