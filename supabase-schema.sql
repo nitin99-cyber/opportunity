@@ -142,26 +142,26 @@ CREATE TABLE IF NOT EXISTS researcher_opportunities (
 
 CREATE TABLE IF NOT EXISTS profile (
   id INTEGER PRIMARY KEY CHECK (id = 1),
-  name TEXT DEFAULT 'Student Researcher',
-  degree TEXT DEFAULT 'B.Tech',
-  branch TEXT DEFAULT 'Computer Science and Engineering',
-  institution TEXT DEFAULT 'MMMUT',
-  current_year INTEGER DEFAULT 2,
-  graduation_year INTEGER DEFAULT 2029,
-  cgpa DOUBLE PRECISION DEFAULT 8.5,
+  name TEXT DEFAULT '',
+  degree TEXT DEFAULT '',
+  branch TEXT DEFAULT '',
+  institution TEXT DEFAULT '',
+  current_year INTEGER DEFAULT 0,
+  graduation_year INTEGER DEFAULT 0,
+  cgpa DOUBLE PRECISION DEFAULT 0,
   skills TEXT DEFAULT '',
   languages TEXT DEFAULT '',
   coursework TEXT DEFAULT '',
   technical_interests TEXT DEFAULT '',
   research_interests TEXT DEFAULT '',
-  preferred_locations TEXT DEFAULT 'India, Remote',
-  location_preference TEXT DEFAULT 'India, Remote',
+  preferred_locations TEXT DEFAULT '',
+  location_preference TEXT DEFAULT '',
   willing_to_relocate INTEGER DEFAULT 0,
-  passport_held INTEGER DEFAULT 1,
+  passport_held INTEGER DEFAULT 0,
   open_to_international INTEGER DEFAULT 1,
-  target_season TEXT DEFAULT 'Summer 2027',
+  target_season TEXT DEFAULT '',
   funding_preference TEXT DEFAULT 'PRIORITIZE_PAID',
-  preferred_duration TEXT DEFAULT '2-3 Months (Summer/Winter)',
+  preferred_duration TEXT DEFAULT '',
   availability TEXT DEFAULT '',
   preferences TEXT DEFAULT '',
   bio TEXT DEFAULT '',
@@ -175,11 +175,11 @@ CREATE TABLE IF NOT EXISTS profile (
   email_min_match_score INTEGER DEFAULT 60,
   email_include_outreach INTEGER DEFAULT 1,
   email_include_deadlines INTEGER DEFAULT 1,
-  target_roles TEXT DEFAULT 'Software Engineering Intern, Backend Intern, AI/ML Intern, Cybersecurity Intern, Research Intern',
+  target_roles TEXT DEFAULT '',
   target_company_types TEXT DEFAULT 'ALL',
   weekly_outreach_goal INTEGER DEFAULT 10,
-  timezone TEXT DEFAULT 'Asia/Kolkata',
-  country TEXT DEFAULT 'India',
+  timezone TEXT DEFAULT 'UTC',
+  country TEXT DEFAULT '',
   embedding_json TEXT DEFAULT '',
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
@@ -421,13 +421,72 @@ CREATE TABLE IF NOT EXISTS outreach_targets (
 );
 
 -- Idempotent column additions for existing Supabase deployments
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS country TEXT DEFAULT 'India';
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS region TEXT DEFAULT 'India';
+ALTER TABLE organizations ADD COLUMN IF NOT EXISTS is_international INTEGER DEFAULT 0;
+
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS institution_type TEXT DEFAULT 'OTHER';
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS canonical_url TEXT DEFAULT '';
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS embedding_json TEXT DEFAULT '';
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS ignored INTEGER DEFAULT 0;
+ALTER TABLE opportunities ADD COLUMN IF NOT EXISTS last_viewed_at TEXT;
+
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS organization_id INTEGER;
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS country TEXT DEFAULT 'India';
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS region TEXT DEFAULT 'India';
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS is_international INTEGER DEFAULT 0;
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS recruitment_evidence TEXT DEFAULT '';
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS last_verified_at TEXT;
+ALTER TABLE researchers ADD COLUMN IF NOT EXISTS saved INTEGER DEFAULT 0;
+
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS bio TEXT DEFAULT '';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS coursework TEXT DEFAULT '';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS portfolio_links TEXT DEFAULT '{}';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS resume_consent INTEGER DEFAULT 0;
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS raw_resume_retention TEXT DEFAULT 'NONE';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS resume_uploaded_at TEXT;
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS email TEXT DEFAULT '';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_notifications_enabled INTEGER DEFAULT 0;
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_digest_frequency TEXT DEFAULT 'WEEKLY';
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_min_match_score INTEGER DEFAULT 60;
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_include_outreach INTEGER DEFAULT 1;
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_include_deadlines INTEGER DEFAULT 1;
-ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_roles TEXT DEFAULT 'Software Engineering Intern, Backend Intern, AI/ML Intern, Cybersecurity Intern, Research Intern';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_roles TEXT DEFAULT '';
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_company_types TEXT DEFAULT 'ALL';
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS weekly_outreach_goal INTEGER DEFAULT 10;
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS timezone TEXT DEFAULT 'UTC';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS country TEXT DEFAULT '';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS embedding_json TEXT DEFAULT '';
+
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS submitted_kit_id INTEGER;
+ALTER TABLE applications ADD COLUMN IF NOT EXISTS submitted_snapshot_json TEXT DEFAULT '{}';
+
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS resume_diffs_json TEXT DEFAULT '[]';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS follow_up_drafts_json TEXT DEFAULT '[]';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS noc_lor_drafts_json TEXT DEFAULT '{}';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS interview_prep_json TEXT DEFAULT '{}';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS roadmap_json TEXT DEFAULT '[]';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS context_json TEXT DEFAULT '{}';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS generation_meta_json TEXT DEFAULT '{}';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS tool_payloads_json TEXT DEFAULT '{}';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS revisions_json TEXT DEFAULT '[]';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS edited_sections_json TEXT DEFAULT '[]';
+ALTER TABLE application_kits ADD COLUMN IF NOT EXISTS generation_status TEXT DEFAULT 'DETERMINISTIC_FALLBACK';
+
+ALTER TABLE source_snapshots ADD COLUMN IF NOT EXISTS normalized_text TEXT DEFAULT '';
+ALTER TABLE source_snapshots ADD COLUMN IF NOT EXISTS change_type TEXT DEFAULT 'NONE';
+ALTER TABLE source_snapshots ADD COLUMN IF NOT EXISTS diff_summary TEXT DEFAULT '';
+ALTER TABLE source_snapshots ADD COLUMN IF NOT EXISTS change_confidence DOUBLE PRECISION DEFAULT 0.0;
+ALTER TABLE source_snapshots ADD COLUMN IF NOT EXISTS needs_review INTEGER DEFAULT 0;
+
+ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS opportunities_created INTEGER DEFAULT 0;
+ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS opportunities_updated INTEGER DEFAULT 0;
+ALTER TABLE discovery_runs ADD COLUMN IF NOT EXISTS providers_used TEXT DEFAULT '';
+
+ALTER TABLE discovered_urls ADD COLUMN IF NOT EXISTS institution_type TEXT DEFAULT 'OTHER';
+ALTER TABLE discovered_urls ADD COLUMN IF NOT EXISTS authenticity_score INTEGER DEFAULT 0;
+ALTER TABLE discovered_urls ADD COLUMN IF NOT EXISTS rejection_reason TEXT DEFAULT '';
+ALTER TABLE discovered_urls ADD COLUMN IF NOT EXISTS opportunity_id INTEGER;
 
 -- ==========================================
 -- Multi-Tenant Authentication & Access Control
