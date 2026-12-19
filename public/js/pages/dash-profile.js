@@ -14,7 +14,8 @@ const PROFILE_TABS = [
   { id: "resume", label: "Resume" },
   { id: "portfolio", label: "Portfolio" },
   { id: "preferences", label: "Preferences" },
-  { id: "privacy", label: "Privacy" }
+  { id: "privacy", label: "Privacy" },
+  { id: "security", label: "Security & Password" }
 ];
 
 let activeTab = "academic";
@@ -178,6 +179,33 @@ export async function renderDashProfile(root) {
             <button type="button" class="btn btn-secondary btn-sm" id="prof-export-btn">Export My Profile &amp; Kits (JSON)</button>
             <button type="button" class="btn btn-danger btn-sm" id="prof-del-res-btn">Delete Resume-Imported Records</button>
           </div>
+        </div>
+      `;
+    } else if (activeTab === "security") {
+      tabHtml = `
+        <div class="stack-md" style="max-width:520px;">
+          <div class="stack-xs">
+            <h2 class="heading-md">Account Security &amp; Password</h2>
+            <p class="body-sm">Signed in as <strong>${esc(state.user?.email || p.email || "")}</strong>. If you were approved with a temporary password, replace it below with your own private password.</p>
+          </div>
+          <form id="prof-password-form" class="stack-sm">
+            <div class="field">
+              <label for="pwd-current">Current / Temporary Password</label>
+              <input type="password" id="pwd-current" class="input" required autocomplete="current-password" placeholder="Enter your current password">
+            </div>
+            <div class="field">
+              <label for="pwd-new">New Password (min 8 characters)</label>
+              <input type="password" id="pwd-new" class="input" minlength="8" required autocomplete="new-password" placeholder="Choose a strong new password">
+            </div>
+            <div class="field">
+              <label for="pwd-confirm">Confirm New Password</label>
+              <input type="password" id="pwd-confirm" class="input" minlength="8" required autocomplete="new-password" placeholder="Re-enter your new password">
+            </div>
+            <div id="pwd-feedback" class="body-sm" style="display:none;"></div>
+            <div>
+              <button type="submit" class="btn btn-primary" id="pwd-submit-btn">Update Password</button>
+            </div>
+          </form>
         </div>
       `;
     }
@@ -372,6 +400,51 @@ export async function renderDashProfile(root) {
       showToast("Resume-imported records deleted");
       renderDashProfile(root);
     };
+
+    const pwdForm = root.querySelector("#prof-password-form");
+    if (pwdForm) {
+      pwdForm.onsubmit = async e => {
+        e.preventDefault();
+        const currentPassword = root.querySelector("#pwd-current").value;
+        const newPassword = root.querySelector("#pwd-new").value;
+        const confirmPassword = root.querySelector("#pwd-confirm").value;
+        const fb = root.querySelector("#pwd-feedback");
+        const btn = root.querySelector("#pwd-submit-btn");
+        fb.style.display = "none";
+
+        if (newPassword.length < 8) {
+          fb.style.color = "var(--danger, #b91c1c)";
+          fb.textContent = "New password must be at least 8 characters long.";
+          fb.style.display = "block";
+          return;
+        }
+        if (newPassword !== confirmPassword) {
+          fb.style.color = "var(--danger, #b91c1c)";
+          fb.textContent = "New passwords do not match.";
+          fb.style.display = "block";
+          return;
+        }
+
+        btn.disabled = true;
+        try {
+          const res = await api("/api/auth/change-password", {
+            method: "POST",
+            body: JSON.stringify({ currentPassword, newPassword })
+          });
+          fb.style.color = "var(--primary, #005C55)";
+          fb.textContent = res.message || "Password updated successfully.";
+          fb.style.display = "block";
+          pwdForm.reset();
+          showToast("Password updated");
+        } catch (err) {
+          fb.style.color = "var(--danger, #b91c1c)";
+          fb.textContent = err.message || "Could not update password.";
+          fb.style.display = "block";
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
   } catch (err) {
     root.innerHTML = renderDashboardShell("/dashboard/profile", renderErrorState(err.message, "prof-retry"));
     bindDashboardShellEvents(root);
