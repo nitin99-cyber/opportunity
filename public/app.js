@@ -17,6 +17,7 @@ import { renderDashStudio } from "./js/pages/dash-studio.js";
 import { renderDashInterview } from "./js/pages/dash-interview.js";
 import { renderDashProfile } from "./js/pages/dash-profile.js";
 import { renderDashNotifications } from "./js/pages/dash-notifications.js";
+import { renderDashOutreach } from "./js/pages/dash-outreach.js";
 import { renderDashSettings } from "./js/pages/dash-settings.js";
 import { renderDashHelp } from "./js/pages/dash-help.js";
 
@@ -44,6 +45,7 @@ const ROUTES = {
   "/dashboard/interview-prep": renderDashInterview,
   "/dashboard/profile": renderDashProfile,
   "/dashboard/notifications": renderDashNotifications,
+  "/dashboard/outreach": renderDashOutreach,
   "/dashboard/settings": renderDashSettings,
   "/dashboard/help": renderDashHelp
 };
@@ -70,3 +72,9 @@ window.addEventListener("keydown", e => {
 
 applySavedTheme();
 initRouter(handleRoute);
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}
