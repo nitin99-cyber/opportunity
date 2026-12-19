@@ -242,6 +242,7 @@ app.get("/api/dashboard", (_, res) => {
 
   // Active reminders
   const activeReminders = reminders.getReminders().slice(0, 5);
+  const outreachSummary = getWeeklyOutreachSummary(db);
 
   res.json({
     profile,
@@ -256,7 +257,16 @@ app.get("/api/dashboard", (_, res) => {
       sourcesPending: one("SELECT COUNT(*) n FROM sources WHERE status='PENDING_REVIEW'").n,
       sourcesApproved: one("SELECT COUNT(*) n FROM sources WHERE status='APPROVED'").n,
       applications: one("SELECT COUNT(*) n FROM applications").n,
-      activeReminders: activeReminders.length
+      activeReminders: activeReminders.length,
+      outreachSentThisWeek: outreachSummary.sentCount,
+      outreachGoal: outreachSummary.goal
+    },
+    outreachSummary: {
+      weekKey: outreachSummary.weekKey,
+      goal: outreachSummary.goal,
+      sentCount: outreachSummary.sentCount,
+      remaining: outreachSummary.remaining,
+      percent: outreachSummary.percent
     },
     topMatches,
     upcomingDeadlines,
