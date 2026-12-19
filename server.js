@@ -302,6 +302,38 @@ app.post("/api/auth/logout", (req, res) => {
   res.json({ ok: true });
 });
 
+app.post("/api/auth/change-password", requireAuth, rateLimit(15, 15 * 60 * 1000), (req, res) => {
+  const currentPassword = String((req.body && req.body.currentPassword) || "");
+  const newPassword = String((req.body && req.body.newPassword) || "");
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: "Current password and new password are required." });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: "New password must be at least 8 characters long." });
+  }
+  if (currentPassword === newPassword) {
+    return res.status(400).json({ error: "New password must be different from your current password." });
+  }
+  const userRow = authDb.prepare("SELECT * FROM users WHERE id = ?").get(Number(req.user.id));
+  if (!userRow || !verifyPassword(currentPassword, userRow.password_hash)) {
+    return res.status(401).json({ error: "Current password is incorrect." });
+  }
+  try {
+    const newHash = hashPassword(newPassword);
+    authDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(newHash, userRow.id);
+    // Keep only the current session active; invalidate any other signed-in devices
+    const rawToken = getSessionTokenFromReq(req);
+    if (rawToken) {
+      const currentHash = crypto.createHash("sha256").update(String(rawToken)).digest("hex");
+      authDb.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(userRow.id, currentHash);
+    }
+    persistAuthAsync();
+    res.json({ ok: true, message: "Password updated successfully." });
+  } catch (err) {
+    res.status(400).json({ error: err.message || "Could not update password." });
+  }
+});
+
 app.post("/api/auth/request-access", rateLimit(10, 60 * 60 * 1000), async (req, res) => {
   const cleanEmail = normalizeEmail((req.body && req.body.email) || "");
   const name = String((req.body && req.body.name) || "").trim().slice(0, 120);
