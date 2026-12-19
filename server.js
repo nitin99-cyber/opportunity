@@ -1891,6 +1891,199 @@ app.post("/api/notifications/dispatch-digest", rateLimit(5, 15 * 60 * 1000), asy
   res.json(result);
 });
 
+app.get("/api/notifications/digest-preview", (_, res) => {
+  const digest = buildPersonalizedDigest(db);
+  res.json({
+    smtpConfigured: isSmtpConfigured(),
+    ...digest
+  });
+});
+
+app.post("/api/notifications/send-personalized", rateLimit(8, 15 * 60 * 1000), async (req, res) => {
+  const profile = db.prepare("SELECT email, email_notifications_enabled FROM profile WHERE id=1").get() || {};
+  if (!profile.email_notifications_enabled || !profile.email) {
+    return res.status(400).json({ error: "Enable opt-in email notifications and save a valid email address first." });
+  }
+  const force = req.body?.force !== false;
+  const result = await dispatchPersonalizedDigest(db, { force });
+  res.json(result);
+});
+
+app.get("/api/notifications/logs", (_, res) => {
+  const logs = db.prepare("SELECT * FROM notification_logs ORDER BY id DESC LIMIT 20").all();
+  res.json(logs);
+});
+
+// 11b. Weekly 10-Startup Outreach Engine (Manual Send Only)
+app.get("/api/outreach", (_, res) => {
+  res.json(getWeeklyOutreachSummary(db));
+});
+
+app.post("/api/outreach", async (req, res) => {
+  const b = req.body || {};
+  const companyName = String(b.company_name || "").trim();
+  if (!companyName) return res.status(400).json({ error: "company_name is required" });
+
+  const profile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  const projects = db.prepare("SELECT * FROM profile_projects WHERE profile_id=1").all();
+  const scored = scoreStartupForProfile(b, profile, projects);
+  let domain = String(b.domain || "").trim();
+  if (!domain && b.website) {
+    try { domain = new URL(b.website).hostname.replace(/^www\./, ""); } catch {}
+  }
+
+  const weekKey = b.assign_this_week ? getCurrentWeekKey(profile.timezone || "Asia/Kolkata") : String(b.week_key || "");
+  const r = db.prepare(`
+    INSERT INTO outreach_targets (
+      company_name, website, domain, sector, stage, location, tech_stack, why_fit,
+      contact_name, contact_role, contact_email, linkedin_url, source, match_score,
+      status, channel, week_key, notes
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'MANUAL', ?, 'QUEUED', ?, ?, ?)
+  `).run(
+    companyName,
+    String(b.website || ""),
+    domain,
+    String(b.sector || "Tech Startup"),
+    String(b.stage || "Startup"),
+    String(b.location || "India / Remote"),
+    String(b.tech_stack || ""),
+    b.why_fit || scored.whyFit,
+    String(b.contact_name || ""),
+    String(b.contact_role || "Founder / Engineering Lead"),
+    String(b.contact_email || ""),
+    String(b.linkedin_url || buildLinkedinPeopleSearchUrl(companyName)),
+    scored.score,
+    String(b.channel || "BOTH"),
+    weekKey,
+    String(b.notes || "")
+  );
+
+  const target = db.prepare("SELECT * FROM outreach_targets WHERE id=?").get(r.lastInsertRowid);
+  if (b.generate_drafts !== false) {
+    await generateStartupOutreachDrafts(db, target, profile, {
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || ""
+    });
+  }
+  const updated = db.prepare("SELECT * FROM outreach_targets WHERE id=?").get(r.lastInsertRowid);
+  res.status(201).json({ ok: true, target: updated, summary: getWeeklyOutreachSummary(db) });
+});
+
+app.post("/api/outreach/discover", rateLimit(15, 15 * 60 * 1000), async (req, res) => {
+  try {
+    const liveSearch = Boolean(req.body?.liveSearch);
+    const result = await discoverStartupsForProfile(db, { liveSearch });
+    res.json({ ok: true, ...result, summary: getWeeklyOutreachSummary(db) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/outreach/prepare-weekly", rateLimit(15, 15 * 60 * 1000), async (req, res) => {
+  try {
+    const summary = await prepareWeeklyStartupBatch(db, {
+      goal: req.body?.goal ? Number(req.body.goal) : undefined,
+      liveSearch: Boolean(req.body?.liveSearch),
+      skipAi: Boolean(req.body?.skipAi),
+      actorKey: req.ip || "local",
+      userApiKey: req.get("X-User-AI-Key") || ""
+    });
+    reminders.generateReminders();
+    res.json({ ok: true, ...summary });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/outreach/:id/draft", rateLimit(30, 15 * 60 * 1000), async (req, res) => {
+  const id = Number(req.params.id);
+  const target = db.prepare("SELECT * FROM outreach_targets WHERE id=?").get(id);
+  if (!target) return res.status(404).json({ error: "Outreach target not found" });
+  const profile = db.prepare("SELECT * FROM profile WHERE id=1").get() || {};
+  const drafts = await generateStartupOutreachDrafts(db, target, profile, {
+    skipAi: Boolean(req.body?.skipAi),
+    actorKey: req.ip || "local",
+    userApiKey: req.get("X-User-AI-Key") || ""
+  });
+  const updated = db.prepare("SELECT * FROM outreach_targets WHERE id=?").get(id);
+  res.json({ ok: true, target: updated, drafts });
+});
+
+app.patch("/api/outreach/:id", (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare("SELECT * FROM outreach_targets WHERE id=?").get(id);
+  if (!existing) return res.status(404).json({ error: "Outreach target not found" });
+
+  const b = req.body || {};
+  const profile = db.prepare("SELECT timezone FROM profile WHERE id=1").get() || {};
+  const currentWeek = getCurrentWeekKey(profile.timezone || "Asia/Kolkata");
+  const nextStatus = b.status ? String(b.status).toUpperCase() : existing.status;
+  const isSendingNow = ["SENT", "REPLIED", "MEETING"].includes(nextStatus) && !["SENT", "REPLIED", "MEETING"].includes(existing.status);
+
+  const sentAt = b.sent_at !== undefined ? b.sent_at : (isSendingNow ? new Date().toISOString() : existing.sent_at);
+  const followUpAt = b.follow_up_at !== undefined ? b.follow_up_at : (isSendingNow && !existing.follow_up_at ? addDaysIso(7) : existing.follow_up_at);
+  const weekKey = b.week_key !== undefined ? b.week_key : (isSendingNow || nextStatus === "DRAFTED" ? (existing.week_key || currentWeek) : existing.week_key);
+
+  db.prepare(`
+    UPDATE outreach_targets SET
+      contact_name = ?,
+      contact_role = ?,
+      contact_email = ?,
+      linkedin_url = ?,
+      status = ?,
+      channel = ?,
+      email_subject = ?,
+      email_draft = ?,
+      linkedin_note = ?,
+      linkedin_dm = ?,
+      week_key = ?,
+      sent_at = ?,
+      follow_up_at = ?,
+      notes = ?,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(
+    b.contact_name !== undefined ? String(b.contact_name) : existing.contact_name,
+    b.contact_role !== undefined ? String(b.contact_role) : existing.contact_role,
+    b.contact_email !== undefined ? String(b.contact_email).trim() : existing.contact_email,
+    b.linkedin_url !== undefined ? String(b.linkedin_url).trim() : existing.linkedin_url,
+    nextStatus,
+    b.channel !== undefined ? String(b.channel).toUpperCase() : existing.channel,
+    b.email_subject !== undefined ? String(b.email_subject) : existing.email_subject,
+    b.email_draft !== undefined ? String(b.email_draft) : existing.email_draft,
+    b.linkedin_note !== undefined ? String(b.linkedin_note).slice(0, 300) : existing.linkedin_note,
+    b.linkedin_dm !== undefined ? String(b.linkedin_dm) : existing.linkedin_dm,
+    weekKey,
+    sentAt,
+    followUpAt,
+    b.notes !== undefined ? String(b.notes) : existing.notes,
+    id
+  );
+
+  // Create a 7-day follow-up reminder when marked SENT
+  if (isSendingNow && followUpAt) {
+    try {
+      db.prepare(`
+        INSERT INTO reminders (title, reminder_type, due_date, reference_id, reference_type)
+        SELECT ?, 'FOLLOW_UP', ?, ?, 'outreach_target'
+        WHERE NOT EXISTS (
+          SELECT 1 FROM reminders WHERE reference_id = ? AND reference_type = 'outreach_target' AND reminder_type = 'FOLLOW_UP' AND is_dismissed = 0
+        )
+      `).run(`Startup Follow-up: ${existing.company_name}`, followUpAt, id, id);
+    } catch {}
+  }
+  reminders.generateReminders();
+
+  const updated = db.prepare("SELECT * FROM outreach_targets WHERE id=?").get(id);
+  res.json({ ok: true, target: updated, summary: getWeeklyOutreachSummary(db) });
+});
+
+app.delete("/api/outreach/:id", (req, res) => {
+  const id = Number(req.params.id);
+  db.prepare("DELETE FROM outreach_targets WHERE id=?").run(id);
+  res.json({ ok: true, summary: getWeeklyOutreachSummary(db) });
+});
+
 // 12. OpenAPI Spec for Mobile App Clients (Flutter / React Native / Android)
 app.get("/api/openapi.json", (_, res) => {
   res.json({
