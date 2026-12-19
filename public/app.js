@@ -1,4 +1,4 @@
-import { applySavedTheme, state, setSignedIn } from "./js/core/state.js";
+import { applySavedTheme, state, checkSession } from "./js/core/state.js";
 import { initRouter, navigate } from "./js/core/router.js";
 import { renderPublicHome } from "./js/pages/public-home.js";
 import { renderPublicExplore } from "./js/pages/public-explore.js";
@@ -30,10 +30,7 @@ const ROUTES = {
   "/how-it-works": renderPublicHow,
   "/about": renderPublicAbout,
   "/signin": renderSignIn,
-  "/get-started": r => {
-    setSignedIn(true);
-    return renderOnboarding(r);
-  },
+  "/get-started": () => navigate("/signin"),
   "/onboarding": renderOnboarding,
   "/dashboard": renderDashOverview,
   "/dashboard/explore": renderDashExplorer,
@@ -50,8 +47,12 @@ const ROUTES = {
   "/dashboard/help": renderDashHelp
 };
 
-function handleRoute(path) {
-  if (path.startsWith("/dashboard") && !state.signedIn) {
+async function handleRoute(path) {
+  const requiresAuth = path.startsWith("/dashboard") || path === "/onboarding";
+  if (requiresAuth && !state.authChecked) {
+    await checkSession();
+  }
+  if (requiresAuth && !state.signedIn) {
     sessionStorage.setItem("opp_radar_after_signin", path);
     return navigate("/signin");
   }

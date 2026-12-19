@@ -3,7 +3,7 @@ services:
     name: opportunity-radar
     runtime: node
     plan: free
-    buildCommand: npm install --omit=optional
+    buildCommand: npm install
     startCommand: npm start
     healthCheckPath: /api/health
     autoDeploy: true

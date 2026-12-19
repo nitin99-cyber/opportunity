@@ -21,7 +21,33 @@ const { generateApplicationKit, regenerateKitSection, buildDeterministicKit, for
 const { buildPersonalizationContext, detectUnsupportedClaims } = require("./lib/studio-context");
 const { getAiProviderStatus, generateStructuredJson } = require("./lib/ai-provider");
 const { sendOptInNotification, dispatchDeadlineAlerts, buildPersonalizedDigest, dispatchPersonalizedDigest, isSmtpConfigured } = require("./lib/mailer");
-const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured } = require("./lib/postgres");
+const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured, getPool } = require("./lib/postgres");
+const {
+  SESSION_COOKIE_NAME,
+  normalizeEmail,
+  isValidEmail,
+  hashPassword,
+  verifyPassword,
+  generateTempPassword,
+  parseCookies,
+  setSessionCookie,
+  clearSessionCookie,
+  createAuthDb,
+  sanitizeUser,
+  countUsers,
+  createUser,
+  createSession,
+  getUserBySessionToken,
+  deleteSession,
+  bootstrapOwnerFromEnv,
+  getTenantDb,
+  createScopedDbProxy,
+  runWithTenantDb,
+  hydrateAuthFromSupabase,
+  syncAuthToSupabase,
+  hydrateTenantFromSupabase,
+  scheduleTenantWorkspaceSync
+} = require("./lib/auth");
 const { extractResearchersFromHtml, upsertDiscoveredResearchers, syncResearcherOpportunityLinks } = require("./lib/researcher-discovery");
 const {
   getCurrentWeekKey,
@@ -101,22 +127,75 @@ app.use((req, res, next) => {
   next();
 });
 
-const db = initDb();
+const ownerDb = initDb();
+const authDb = createAuthDb();
+const db = createScopedDbProxy(ownerDb);
+const hydratedTenants = new Set();
+
+async function ensureTenantReady(user) {
+  const tenantDb = getTenantDb(user, ownerDb);
+  if (user.role !== "owner" && Number(user.id) > 1 && isSupabaseConfigured() && !hydratedTenants.has(Number(user.id))) {
+    hydratedTenants.add(Number(user.id));
+    await hydrateTenantFromSupabase(user.id, tenantDb, getPool()).catch(() => {});
+  }
+  return tenantDb;
+}
+
+function getSessionTokenFromReq(req) {
+  const cookies = parseCookies(req.headers.cookie || "");
+  return cookies[SESSION_COOKIE_NAME] || "";
+}
+
+function persistAuthAsync() {
+  if (isSupabaseConfigured()) {
+    syncAuthToSupabase(authDb, getPool()).catch(() => {});
+  }
+}
+
+async function requireAuth(req, res, next) {
+  try {
+    const rawToken = getSessionTokenFromReq(req);
+    const user = getUserBySessionToken(authDb, rawToken);
+    if (!user) {
+      return res.status(401).json({ error: "Authentication required. Please sign in to access this workspace." });
+    }
+    const tenantDb = await ensureTenantReady(user);
+    req.user = user;
+    req.tenantDb = tenantDb;
+    runWithTenantDb(tenantDb, () => next());
+  } catch (err) {
+    return res.status(500).json({ error: "Authentication check failed." });
+  }
+}
+
+function requireOwner(req, res, next) {
+  if (!req.user || req.user.role !== "owner") {
+    return res.status(403).json({ error: "Owner privileges required." });
+  }
+  next();
+}
 
 // Mirror durable SQLite mutations to Supabase PostgreSQL when DATABASE_URL is configured
 app.use((req, res, next) => {
   if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isSupabaseConfigured()) {
     res.on("finish", () => {
-      if (res.statusCode < 400) scheduleSupabaseSync(db, 1000);
+      if (res.statusCode < 400) {
+        if (req.user && req.user.role !== "owner" && Number(req.user.id) > 1 && req.tenantDb) {
+          scheduleTenantWorkspaceSync(req.user.id, req.tenantDb, getPool(), 1200);
+        } else {
+          scheduleSupabaseSync(ownerDb, 1000);
+        }
+      }
     });
   }
   next();
 });
 
-// 1. Initialize Schema & Seeds
-setupSchema(db);
-seedDatabase(db);
-try { syncResearcherOpportunityLinks(db); } catch {}
+// 1. Initialize Schema & Seeds on Owner DB
+setupSchema(ownerDb);
+seedDatabase(ownerDb);
+try { syncResearcherOpportunityLinks(ownerDb); } catch {}
+bootstrapOwnerFromEnv(authDb);
 
 const discovery = new DiscoveryEngine(db);
 const fetcher = new SourceFetcher(db);
@@ -134,6 +213,181 @@ if (process.env.DISABLE_BACKGROUND_SCHEDULER !== "true") {
 app.use(express.raw({ type: "application/pdf", limit: "15mb" }));
 app.use(express.json({ limit: "15mb" }));
 app.use(express.static(path.join(__dirname, "public")));
+
+// ==========================================
+// Public Authentication & Access Request API
+// ==========================================
+
+app.get("/api/auth/me", (req, res) => {
+  const needsOwnerSetup = countUsers(authDb) === 0;
+  const rawToken = getSessionTokenFromReq(req);
+  const user = getUserBySessionToken(authDb, rawToken);
+  res.json({
+    authenticated: Boolean(user),
+    user: user || null,
+    needsOwnerSetup
+  });
+});
+
+app.post("/api/auth/setup-owner", rateLimit(10, 15 * 60 * 1000), (req, res) => {
+  if (countUsers(authDb) > 0) {
+    return res.status(403).json({ error: "Owner account has already been configured. Please sign in." });
+  }
+  const { name, email, password } = req.body || {};
+  try {
+    const owner = createUser(authDb, { email, name: name || "Owner", password, role: "owner" });
+    const session = createSession(authDb, owner.id, req.get("user-agent") || "");
+    setSessionCookie(res, session.rawToken, req);
+    persistAuthAsync();
+    res.status(201).json({ ok: true, user: owner });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post("/api/auth/login", rateLimit(20, 15 * 60 * 1000), async (req, res) => {
+  const cleanEmail = normalizeEmail((req.body && req.body.email) || "");
+  const password = String((req.body && req.body.password) || "");
+  if (!cleanEmail || !password) {
+    return res.status(400).json({ error: "Email and password are required." });
+  }
+  const row = authDb.prepare("SELECT * FROM users WHERE email = ?").get(cleanEmail);
+  if (!row || Number(row.is_active) !== 1 || !verifyPassword(password, row.password_hash)) {
+    return res.status(401).json({ error: "Invalid email or password." });
+  }
+  authDb.prepare("UPDATE users SET last_login_at = ? WHERE id = ?").run(new Date().toISOString(), row.id);
+  const session = createSession(authDb, row.id, req.get("user-agent") || "");
+  setSessionCookie(res, session.rawToken, req);
+  const user = sanitizeUser(authDb.prepare("SELECT * FROM users WHERE id = ?").get(row.id));
+  await ensureTenantReady(user);
+  persistAuthAsync();
+  res.json({ ok: true, user });
+});
+
+app.post("/api/auth/logout", (req, res) => {
+  const rawToken = getSessionTokenFromReq(req);
+  deleteSession(authDb, rawToken);
+  clearSessionCookie(res);
+  persistAuthAsync();
+  res.json({ ok: true });
+});
+
+app.post("/api/auth/request-access", rateLimit(10, 60 * 60 * 1000), (req, res) => {
+  const cleanEmail = normalizeEmail((req.body && req.body.email) || "");
+  const name = String((req.body && req.body.name) || "").trim().slice(0, 120);
+  const note = String((req.body && req.body.note) || "").trim().slice(0, 400);
+  if (!isValidEmail(cleanEmail)) {
+    return res.status(400).json({ error: "Please enter a valid email address." });
+  }
+  const existingUser = authDb.prepare("SELECT id FROM users WHERE email = ?").get(cleanEmail);
+  if (existingUser) {
+    return res.json({ ok: true, message: "If you already have an account, please sign in above." });
+  }
+  const existingReq = authDb.prepare("SELECT id, status FROM access_requests WHERE email = ?").get(cleanEmail);
+  if (existingReq) {
+    authDb.prepare("UPDATE access_requests SET name = ?, note = ?, status = 'PENDING', reviewed_at = NULL WHERE id = ?")
+      .run(name, note, existingReq.id);
+  } else {
+    authDb.prepare("INSERT INTO access_requests (email, name, note, status) VALUES (?, ?, ?, 'PENDING')")
+      .run(cleanEmail, name, note);
+  }
+  persistAuthAsync();
+  res.status(201).json({
+    ok: true,
+    message: "Request submitted! The owner will review your email and share your sign-in credentials."
+  });
+});
+
+// ==========================================
+// Owner-Only User & Access Request Management
+// ==========================================
+
+app.get("/api/admin/access-requests", requireAuth, requireOwner, (_, res) => {
+  const requests = authDb.prepare("SELECT * FROM access_requests ORDER BY id DESC").all();
+  const users = authDb.prepare("SELECT * FROM users ORDER BY id ASC").all().map(sanitizeUser);
+  res.json({ requests, users });
+});
+
+app.post("/api/admin/access-requests/:id/approve", requireAuth, requireOwner, (req, res) => {
+  const reqRow = authDb.prepare("SELECT * FROM access_requests WHERE id = ?").get(Number(req.params.id));
+  if (!reqRow) return res.status(404).json({ error: "Access request not found." });
+  const customPassword = String((req.body && req.body.password) || "").trim();
+  const tempPassword = customPassword.length >= 8 ? customPassword : generateTempPassword(14);
+  try {
+    let user = authDb.prepare("SELECT * FROM users WHERE email = ?").get(reqRow.email);
+    if (!user) {
+      user = createUser(authDb, {
+        email: reqRow.email,
+        name: reqRow.name || reqRow.email.split("@")[0],
+        password: tempPassword,
+        role: "user"
+      });
+    } else {
+      authDb.prepare("UPDATE users SET password_hash = ?, is_active = 1 WHERE id = ?").run(hashPassword(tempPassword), user.id);
+      user = sanitizeUser(authDb.prepare("SELECT * FROM users WHERE id = ?").get(user.id));
+    }
+    authDb.prepare("UPDATE access_requests SET status = 'APPROVED', reviewed_at = ? WHERE id = ?")
+      .run(new Date().toISOString(), reqRow.id);
+    persistAuthAsync();
+    res.json({ ok: true, user, tempPassword });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post("/api/admin/access-requests/:id/reject", requireAuth, requireOwner, (req, res) => {
+  authDb.prepare("UPDATE access_requests SET status = 'REJECTED', reviewed_at = ? WHERE id = ?")
+    .run(new Date().toISOString(), Number(req.params.id));
+  persistAuthAsync();
+  res.json({ ok: true });
+});
+
+app.post("/api/admin/users", requireAuth, requireOwner, (req, res) => {
+  const { email, name, password } = req.body || {};
+  const tempPassword = String(password || "").trim().length >= 8 ? String(password).trim() : generateTempPassword(14);
+  try {
+    const user = createUser(authDb, { email, name, password: tempPassword, role: "user" });
+    persistAuthAsync();
+    res.status(201).json({ ok: true, user, tempPassword });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch("/api/admin/users/:id", requireAuth, requireOwner, (req, res) => {
+  const uid = Number(req.params.id);
+  const target = authDb.prepare("SELECT * FROM users WHERE id = ?").get(uid);
+  if (!target) return res.status(404).json({ error: "User not found." });
+  const { is_active, reset_password } = req.body || {};
+  let tempPassword = null;
+  if (typeof is_active === "boolean" && target.role !== "owner") {
+    authDb.prepare("UPDATE users SET is_active = ? WHERE id = ?").run(is_active ? 1 : 0, uid);
+    if (!is_active) {
+      authDb.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
+    }
+  }
+  if (reset_password) {
+    tempPassword = typeof reset_password === "string" && reset_password.length >= 8
+      ? reset_password
+      : generateTempPassword(14);
+    authDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(tempPassword), uid);
+    authDb.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
+  }
+  persistAuthAsync();
+  res.json({
+    ok: true,
+    user: sanitizeUser(authDb.prepare("SELECT * FROM users WHERE id = ?").get(uid)),
+    tempPassword
+  });
+});
+
+// Gate EVERY other /api/* endpoint behind strict authentication + tenant DB isolation
+app.use("/api", (req, res, next) => {
+  if (req.path === "/health" || req.path.startsWith("/auth/") || req.path.startsWith("/admin/")) {
+    return next();
+  }
+  return requireAuth(req, res, next);
+});
 
 const all = sql => db.prepare(sql).all();
 const one = sql => db.prepare(sql).get();
@@ -2174,7 +2428,12 @@ app.get("*", (_, res) => res.sendFile(path.join(__dirname, "public", "index.html
 const port = process.env.PORT || 3000;
 async function startServer() {
   try {
-    dbBackendStatus = await initSupabasePersistence(db);
+    dbBackendStatus = await initSupabasePersistence(ownerDb);
+    if (isSupabaseConfigured()) {
+      await hydrateAuthFromSupabase(authDb, getPool());
+      const created = bootstrapOwnerFromEnv(authDb);
+      if (created) await syncAuthToSupabase(authDb, getPool());
+    }
   } catch (err) {
     console.warn("Supabase startup check warning:", err.message);
     dbBackendStatus = { enabled: false, backend: "sqlite-local", error: err.message };

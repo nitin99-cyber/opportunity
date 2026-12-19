@@ -11,11 +11,13 @@ export async function renderDashSettings(root) {
 
   try {
     await refreshDashboardState().catch(() => {});
-    const [prof, cfg, sources, stats] = await Promise.all([
+    const isOwner = state.user?.role === "owner";
+    const [prof, cfg, sources, stats, adminData] = await Promise.all([
       api("/api/profile"),
       api("/api/config"),
       api("/api/sources"),
-      api("/api/discovery/stats")
+      api("/api/discovery/stats"),
+      isOwner ? api("/api/admin/access-requests").catch(() => ({ requests: [], users: [] })) : Promise.resolve(null)
     ]);
 
     const html = `
@@ -129,6 +131,77 @@ export async function renderDashSettings(root) {
           </table>
         </div>
       </section>
+
+      ${isOwner && adminData ? `
+      <section class="card stack-md animate-reveal">
+        <div class="stack-xs">
+          <span class="kicker">Owner Security Controls</span>
+          <h2 class="heading-md">Access Requests &amp; User Accounts</h2>
+          <p class="body-sm">Approve email requests to provision a separate, completely isolated workspace for each user. Generated passwords are shown once so you can share them securely.</p>
+        </div>
+
+        <div id="admin-temp-creds" class="card-recessed stack-xs" style="display:none; border-left:3px solid var(--primary, #005C55);"></div>
+
+        <div class="stack-sm">
+          <h3 class="heading-sm">Create New User Directly</h3>
+          <div class="grid-3" style="gap:10px; align-items:end;">
+            <div class="field"><label>Email</label><input type="email" id="admin-new-email" class="input" placeholder="user@example.com"></div>
+            <div class="field"><label>Name</label><input type="text" id="admin-new-name" class="input" placeholder="Optional name"></div>
+            <button type="button" class="btn btn-primary" id="admin-create-user-btn">Create Account</button>
+          </div>
+        </div>
+
+        <div class="stack-sm">
+          <h3 class="heading-sm">Pending &amp; Past Access Requests (${(adminData.requests || []).length})</h3>
+          ${(adminData.requests || []).length ? `
+          <div style="overflow-x:auto;">
+            <table class="data-table">
+              <thead><tr><th>Email</th><th>Name</th><th>Note</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>
+                ${adminData.requests.map(r => `
+                  <tr>
+                    <td><strong>${esc(r.email)}</strong></td>
+                    <td>${esc(r.name || "—")}</td>
+                    <td class="body-sm">${esc(r.note || "—")}</td>
+                    <td><span class="badge ${r.status === "APPROVED" ? "badge-verified" : r.status === "REJECTED" ? "badge-ineligible" : "badge-unverified"}">${esc(r.status)}</span></td>
+                    <td>
+                      <div class="row-wrap">
+                        ${r.status !== "APPROVED" ? `<button type="button" class="btn btn-primary btn-xs" data-approve-req="${r.id}">Approve</button>` : ""}
+                        ${r.status === "PENDING" ? `<button type="button" class="btn btn-ghost btn-xs" data-reject-req="${r.id}">Reject</button>` : ""}
+                      </div>
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>` : `<p class="body-sm">No access requests yet.</p>`}
+        </div>
+
+        <div class="stack-sm">
+          <h3 class="heading-sm">Active Accounts (${(adminData.users || []).length})</h3>
+          <div style="overflow-x:auto;">
+            <table class="data-table">
+              <thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Actions</th></tr></thead>
+              <tbody>
+                ${(adminData.users || []).map(u => `
+                  <tr>
+                    <td><strong>${esc(u.email)}</strong><div class="body-sm">${esc(u.name)}</div></td>
+                    <td><span class="badge badge-neutral">${esc(u.role)}</span></td>
+                    <td><span class="badge ${u.is_active ? "badge-verified" : "badge-ineligible"}">${u.is_active ? "Active" : "Disabled"}</span></td>
+                    <td>
+                      <div class="row-wrap">
+                        <button type="button" class="btn btn-secondary btn-xs" data-reset-pwd="${u.id}">Reset Password</button>
+                        ${u.role !== "owner" ? `<button type="button" class="btn btn-ghost btn-xs" data-toggle-active="${u.id}" data-next-active="${u.is_active ? "0" : "1"}">${u.is_active ? "Disable" : "Enable"}</button>` : ""}
+                      </div>
+                    </td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+      ` : ""}
     `;
 
     root.innerHTML = renderDashboardShell("/dashboard/settings", html);
@@ -223,6 +296,81 @@ export async function renderDashSettings(root) {
         renderDashSettings(root);
       };
     });
+
+    if (isOwner) {
+      const showTempCreds = (email, tempPassword) => {
+        const box = root.querySelector("#admin-temp-creds");
+        if (!box) return;
+        box.style.display = "block";
+        box.innerHTML = `
+          <span class="label-sm-caps">Generated Credentials (copy &amp; send securely — shown once)</span>
+          <p class="body-sm"><strong>Email:</strong> <code>${esc(email)}</code></p>
+          <p class="body-sm"><strong>Password:</strong> <code>${esc(tempPassword)}</code></p>
+        `;
+      };
+
+      const createUserBtn = root.querySelector("#admin-create-user-btn");
+      if (createUserBtn) {
+        createUserBtn.onclick = async () => {
+          const email = root.querySelector("#admin-new-email").value.trim();
+          const name = root.querySelector("#admin-new-name").value.trim();
+          if (!email) return showToast("Enter an email address.", "error");
+          try {
+            const res = await api("/api/admin/users", { method: "POST", body: JSON.stringify({ email, name }) });
+            showToast(`Account created for ${res.user.email}`);
+            showTempCreds(res.user.email, res.tempPassword);
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        };
+      }
+
+      root.querySelectorAll("[data-approve-req]").forEach(btn => {
+        btn.onclick = async () => {
+          try {
+            const res = await api(`/api/admin/access-requests/${btn.dataset.approveReq}/approve`, { method: "POST", body: JSON.stringify({}) });
+            showToast(`Approved ${res.user.email}`);
+            showTempCreds(res.user.email, res.tempPassword);
+            btn.disabled = true;
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        };
+      });
+
+      root.querySelectorAll("[data-reject-req]").forEach(btn => {
+        btn.onclick = async () => {
+          await api(`/api/admin/access-requests/${btn.dataset.rejectReq}/reject`, { method: "POST" });
+          showToast("Request rejected");
+          renderDashSettings(root);
+        };
+      });
+
+      root.querySelectorAll("[data-reset-pwd]").forEach(btn => {
+        btn.onclick = async () => {
+          try {
+            const res = await api(`/api/admin/users/${btn.dataset.resetPwd}`, { method: "PATCH", body: JSON.stringify({ reset_password: true }) });
+            showToast(`Password reset for ${res.user.email}`);
+            showTempCreds(res.user.email, res.tempPassword);
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        };
+      });
+
+      root.querySelectorAll("[data-toggle-active]").forEach(btn => {
+        btn.onclick = async () => {
+          const isActive = btn.dataset.nextActive === "1";
+          try {
+            const res = await api(`/api/admin/users/${btn.dataset.toggleActive}`, { method: "PATCH", body: JSON.stringify({ is_active: isActive }) });
+            showToast(`${res.user.email} ${isActive ? "enabled" : "disabled"}`);
+            renderDashSettings(root);
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        };
+      });
+    }
   } catch (err) {
     root.innerHTML = renderDashboardShell("/dashboard/settings", renderErrorState(err.message, "set-retry"));
     bindDashboardShellEvents(root);

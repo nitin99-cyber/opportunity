@@ -1,7 +1,7 @@
 import { esc, initialsFromName } from "../core/formatters.js";
 import { ICON } from "../core/icons.js";
 import { navigate } from "../core/router.js";
-import { state, setSignedIn } from "../core/state.js";
+import { state, logoutSession } from "../core/state.js";
 
 const SIDEBAR_GROUPS = [
   {
@@ -140,11 +140,15 @@ export function renderDashboardShell(activePath, contentHtml) {
                 <span class="hidden-xs">${esc((prof.name || "Student").split(" ")[0])}</span>
               </button>
               <div class="dropdown-menu hidden" id="dash-user-dropdown">
+                <div style="padding:6px 12px; font-size:12px; color:var(--text-muted); border-bottom:1px solid var(--border-subtle); margin-bottom:4px;">
+                  <strong>${esc(state.user?.name || (prof.name || "Student"))}</strong><br>
+                  <span>${esc(state.user?.email || "")}</span>
+                </div>
                 <button type="button" class="dropdown-item" data-dash-nav="/dashboard/profile">${ICON.user("sm")} My Profile</button>
                 <button type="button" class="dropdown-item" data-dash-nav="/dashboard/settings">${ICON.settings("sm")} Settings</button>
                 <button type="button" class="dropdown-item" data-dash-nav="/onboarding">${ICON.sparkles("sm")} Re-run Onboarding</button>
                 <hr style="border:none; border-top:1px solid var(--border-subtle); margin:4px 0;">
-                <button type="button" class="dropdown-item" id="dash-signout-btn">${ICON.arrowRight("sm")} Return to Public Site</button>
+                <button type="button" class="dropdown-item" id="dash-signout-btn">${ICON.arrowRight("sm")} Sign Out</button>
               </div>
             </div>
           </div>
@@ -238,9 +242,9 @@ export function bindDashboardShellEvents(root) {
 
   const signOutBtn = root.querySelector("#dash-signout-btn");
   if (signOutBtn) {
-    signOutBtn.onclick = () => {
-      setSignedIn(false);
-      navigate("/");
+    signOutBtn.onclick = async () => {
+      await logoutSession();
+      navigate("/signin");
     };
   }
 

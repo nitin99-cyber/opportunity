@@ -17,7 +17,10 @@ const DEFAULT_EXPLORER = {
 
 export const state = {
   route: "/",
-  signedIn: localStorage.getItem("opp_radar_signed_in") === "1",
+  signedIn: false,
+  authChecked: false,
+  needsOwnerSetup: false,
+  user: null,
   onboardingDone: localStorage.getItem("opp_radar_onboarding_done") === "1",
   sidebarCollapsed: localStorage.getItem("opp_radar_sidebar_collapsed") === "1",
   theme: localStorage.getItem("opp_radar_theme") || "light",
@@ -43,9 +46,38 @@ export function resetExplorerDefaults() {
   state.explorerFilters = { ...DEFAULT_EXPLORER };
 }
 
-export function setSignedIn(val) {
+export function setSignedIn(val, user = null) {
   state.signedIn = Boolean(val);
-  localStorage.setItem("opp_radar_signed_in", state.signedIn ? "1" : "0");
+  state.user = val ? (user || state.user) : null;
+  state.authChecked = true;
+  if (!val) {
+    state.profile = null;
+    state.dashboard = null;
+  }
+}
+
+export async function checkSession() {
+  try {
+    const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+    const data = await res.json();
+    state.authChecked = true;
+    state.needsOwnerSetup = Boolean(data.needsOwnerSetup);
+    state.signedIn = Boolean(data.authenticated && data.user);
+    state.user = data.user || null;
+    return data;
+  } catch {
+    state.authChecked = true;
+    state.signedIn = false;
+    state.user = null;
+    return { authenticated: false, user: null, needsOwnerSetup: false };
+  }
+}
+
+export async function logoutSession() {
+  try {
+    await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+  } catch {}
+  setSignedIn(false, null);
 }
 
 export function setOnboardingDone(val) {

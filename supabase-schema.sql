@@ -428,3 +428,42 @@ ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_include_deadlines INTEGER DEF
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_roles TEXT DEFAULT 'Software Engineering Intern, Backend Intern, AI/ML Intern, Cybersecurity Intern, Research Intern';
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_company_types TEXT DEFAULT 'ALL';
 ALTER TABLE profile ADD COLUMN IF NOT EXISTS weekly_outreach_goal INTEGER DEFAULT 10;
+
+-- ==========================================
+-- Multi-Tenant Authentication & Access Control
+-- ==========================================
+
+CREATE TABLE IF NOT EXISTS users (
+  id INTEGER PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'user',
+  is_active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT,
+  last_login_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL,
+  expires_at TEXT NOT NULL,
+  user_agent TEXT DEFAULT '',
+  created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS access_requests (
+  id INTEGER PRIMARY KEY,
+  email TEXT UNIQUE NOT NULL,
+  name TEXT DEFAULT '',
+  note TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'PENDING',
+  created_at TEXT,
+  reviewed_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS tenant_workspaces (
+  user_id INTEGER PRIMARY KEY,
+  data_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
