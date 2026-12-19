@@ -146,6 +146,16 @@ export async function renderDashOverview(root) {
           </section>
 
           <section class="card stack-sm">
+            <div class="row-between">
+              <h2 class="heading-sm">Weekly Startup Outreach</h2>
+              <span class="badge ${(dash.outreachSummary?.sentCount || 0) >= (dash.outreachSummary?.goal || 10) ? "badge-verified" : "badge-warning"} badge-mono">${dash.outreachSummary?.sentCount || 0}/${dash.outreachSummary?.goal || 10}</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" style="width:${dash.outreachSummary?.percent || 0}%;"></div></div>
+            <p class="body-sm">${dash.outreachSummary?.remaining > 0 ? `${dash.outreachSummary.remaining} startup(s) left this week (${esc(dash.outreachSummary.weekKey)}).` : "Weekly 10-startup goal hit!"}</p>
+            <button type="button" class="btn btn-primary btn-sm" id="qa-outreach">${ICON.send("sm")} Open Startup Outreach</button>
+          </section>
+
+          <section class="card stack-sm">
             <h2 class="heading-sm">Quick Actions</h2>
             <button type="button" class="btn btn-primary btn-sm" id="qa-verify-full">${ICON.shield("sm")} Verify Link or Photo</button>
             <button type="button" class="btn btn-secondary btn-sm" id="qa-explore">Find Opportunities</button>
@@ -182,6 +192,7 @@ export async function renderDashOverview(root) {
     root.querySelector("#qa-verify-full").onclick = () => navigate("/dashboard/verify");
     root.querySelector("#ov-open-photo-ver").onclick = () => navigate("/dashboard/verify");
     root.querySelector("#qa-explore").onclick = () => navigate("/dashboard/explore");
+    root.querySelector("#qa-outreach").onclick = () => navigate("/dashboard/outreach");
     root.querySelector("#qa-researchers").onclick = () => navigate("/dashboard/researchers");
     root.querySelector("#qa-apps").onclick = () => navigate("/dashboard/applications");
 
