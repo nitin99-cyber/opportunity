@@ -10,7 +10,7 @@ try { process.loadEnvFile(); } catch {}
 
 const { initDb } = require("../db");
 const { setupSchema } = require("../lib/schema");
-const { isSupabaseConfigured, getPool, ensureSupabaseSchema, syncAllToSupabase } = require("../lib/postgres");
+const { DURABLE_TABLES, isSupabaseConfigured, getPool, ensureSupabaseSchema, syncAllToSupabase } = require("../lib/postgres");
 const { createAuthDb, syncAuthToSupabase } = require("../lib/auth");
 
 async function main() {
@@ -25,10 +25,23 @@ async function main() {
 
   console.log("1. Ensuring Supabase schema exists...");
   await ensureSupabaseSchema(pgPool);
+  console.log("   Schema verified.");
 
-  console.log("2. Pushing local workspace data (data/radar.db) to Supabase...");
-  const synced = await syncAllToSupabase(ownerDb, pgPool);
-  console.log("   Workspace sync result:", synced ? "SUCCESS" : "FAILED");
+  console.log("2. Pushing local workspace data (data/radar.db) to Supabase table-by-table...");
+  let totalSynced = 0;
+  for (const table of DURABLE_TABLES) {
+    const cnt = ownerDb.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get().c;
+    if (cnt === 0) {
+      // Still sync empty user-mutable tables to clear stale rows if needed
+      await syncAllToSupabase(ownerDb, pgPool, [table]);
+      console.log(`   - ${table}: 0 rows`);
+      continue;
+    }
+    const res = await syncAllToSupabase(ownerDb, pgPool, [table]);
+    totalSynced += res.synced || 0;
+    console.log(`   - ${table}: synced ${res.synced || 0} row(s)`);
+  }
+  console.log(`   Workspace sync complete (${totalSynced} total rows).`);
 
   const authDb = createAuthDb();
   const userCount = authDb.prepare("SELECT COUNT(*) AS cnt FROM users").get().cnt;
@@ -36,11 +49,11 @@ async function main() {
     console.log(`3. Syncing ${userCount} auth user(s) to Supabase...`);
     await syncAuthToSupabase(authDb, pgPool);
   } else {
-    console.log("3. No local auth users yet (you can create your owner account on /signin).");
+    console.log("3. No local auth users (Supabase users remain untouched).");
   }
 
   const summary = {};
-  for (const t of ["opportunities", "applications", "application_kits", "profile_projects", "outreach_targets", "researchers", "sources", "reminders"]) {
+  for (const t of ["opportunities", "applications", "application_kits", "profile_projects", "profile_experiences", "profile_education", "outreach_targets", "researchers", "sources", "reminders"]) {
     try {
       const r = await pgPool.query(`SELECT COUNT(*)::int AS cnt FROM ${t}`);
       summary[t] = r.rows[0].cnt;
@@ -53,7 +66,6 @@ async function main() {
 }
 
 main().catch(err => {
-  console.error("Migration failed:", err.message);
+  console.error("Migration failed:", err);
   process.exit(1);
 });
-
