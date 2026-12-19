@@ -178,7 +178,7 @@ export async function renderSignIn(root) {
           })
         });
         fb.style.color = "var(--primary, #005C55)";
-        fb.textContent = esc(res.message || "Request sent to owner.");
+        fb.textContent = res.message || "Request sent to owner.";
         fb.style.display = "block";
         reqForm.reset();
       } catch (err) {

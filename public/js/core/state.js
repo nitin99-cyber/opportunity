@@ -50,9 +50,12 @@ export function setSignedIn(val, user = null) {
   state.signedIn = Boolean(val);
   state.user = val ? (user || state.user) : null;
   state.authChecked = true;
+  state.profile = null;
+  state.dashboard = null;
+  state.selectedStudioOppId = null;
   if (!val) {
-    state.profile = null;
-    state.dashboard = null;
+    state.explorerFilters = { ...DEFAULT_EXPLORER };
+    try { sessionStorage.removeItem("opp_radar_byok"); } catch {}
   }
 }
 
