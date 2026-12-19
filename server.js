@@ -20,8 +20,8 @@ const { evaluateExternalInternship } = require("./lib/evaluator");
 const { generateApplicationKit, regenerateKitSection, buildDeterministicKit, formatKitRow, syncLegacyColumnsFromPayloads } = require("./lib/kit-generator");
 const { buildPersonalizationContext, detectUnsupportedClaims } = require("./lib/studio-context");
 const { getAiProviderStatus, generateStructuredJson } = require("./lib/ai-provider");
-const { sendOptInNotification, dispatchDeadlineAlerts, buildPersonalizedDigest, dispatchPersonalizedDigest, isSmtpConfigured } = require("./lib/mailer");
-const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured, getPool } = require("./lib/postgres");
+const { sendOptInNotification, sendAccessRequestAlert, dispatchDeadlineAlerts, buildPersonalizedDigest, dispatchPersonalizedDigest, isSmtpConfigured } = require("./lib/mailer");
+const { initSupabasePersistence, scheduleSupabaseSync, flushSupabaseSync, isSupabaseConfigured, getPool } = require("./lib/postgres");
 const {
   SESSION_COOKIE_NAME,
   normalizeEmail,
@@ -45,7 +45,10 @@ const {
   runWithTenantDb,
   hydrateAuthFromSupabase,
   syncAuthToSupabase,
+  deleteSessionFromSupabase,
+  revokeUserSessionsInSupabase,
   hydrateTenantFromSupabase,
+  syncTenantWorkspaceNow,
   scheduleTenantWorkspaceSync
 } = require("./lib/auth");
 const { extractResearchersFromHtml, upsertDiscoveredResearchers, syncResearcherOpportunityLinks } = require("./lib/researcher-discovery");
@@ -136,7 +139,10 @@ async function ensureTenantReady(user) {
   const tenantDb = getTenantDb(user, ownerDb);
   if (user.role !== "owner" && Number(user.id) > 1 && isSupabaseConfigured() && !hydratedTenants.has(Number(user.id))) {
     hydratedTenants.add(Number(user.id));
-    await hydrateTenantFromSupabase(user.id, tenantDb, getPool()).catch(() => {});
+    const hadRemote = await hydrateTenantFromSupabase(user.id, tenantDb, getPool()).catch(() => false);
+    if (!hadRemote) {
+      await syncTenantWorkspaceNow(user.id, tenantDb, getPool()).catch(() => false);
+    }
   }
   return tenantDb;
 }
@@ -175,15 +181,17 @@ function requireOwner(req, res, next) {
   next();
 }
 
-// Mirror durable SQLite mutations to Supabase PostgreSQL when DATABASE_URL is configured
-app.use((req, res, next) => {
+// Prevent browsers/proxies from caching authenticated responses across users & mirror writes to Supabase
+app.use("/api", (req, res, next) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+  res.setHeader("Pragma", "no-cache");
   if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method) && isSupabaseConfigured()) {
     res.on("finish", () => {
-      if (res.statusCode < 400) {
-        if (req.user && req.user.role !== "owner" && Number(req.user.id) > 1 && req.tenantDb) {
-          scheduleTenantWorkspaceSync(req.user.id, req.tenantDb, getPool(), 1200);
-        } else {
+      if (res.statusCode < 400 && req.user) {
+        if (req.user.role === "owner" && Number(req.user.id) === 1) {
           scheduleSupabaseSync(ownerDb, 1000);
+        } else if (Number(req.user.id) > 1 && req.tenantDb) {
+          scheduleTenantWorkspaceSync(req.user.id, req.tenantDb, getPool(), 1200);
         }
       }
     });
@@ -195,19 +203,28 @@ app.use((req, res, next) => {
 setupSchema(ownerDb);
 seedDatabase(ownerDb);
 try { syncResearcherOpportunityLinks(ownerDb); } catch {}
-bootstrapOwnerFromEnv(authDb);
+if (!isSupabaseConfigured()) {
+  bootstrapOwnerFromEnv(authDb);
+}
 
 const discovery = new DiscoveryEngine(db);
 const fetcher = new SourceFetcher(db);
 const reminders = new ReminderManager(db);
 const scheduler = new JobScheduler(db);
+const backgroundScheduler = new JobScheduler(ownerDb, {
+  onCycleComplete: () => {
+    if (isSupabaseConfigured()) scheduleSupabaseSync(ownerDb, 1500);
+  }
+});
 
-// Sync initial reminders
-reminders.generateReminders();
+// Sync initial reminders for owner DB
+runWithTenantDb(ownerDb, () => {
+  reminders.generateReminders();
+});
 
-// Start periodic verification and reminder checks
+// Start periodic verification and reminder checks strictly on ownerDb
 if (process.env.DISABLE_BACKGROUND_SCHEDULER !== "true") {
-  scheduler.startPeriodicTasks(300000); // every 5 minutes
+  backgroundScheduler.startPeriodicTasks(300000); // every 5 minutes
 }
 
 app.use(express.raw({ type: "application/pdf", limit: "15mb" }));
@@ -264,15 +281,28 @@ app.post("/api/auth/login", rateLimit(20, 15 * 60 * 1000), async (req, res) => {
   res.json({ ok: true, user });
 });
 
+function resolveOwnerAlertRecipient() {
+  const ownerUser = authDb.prepare("SELECT email, name FROM users WHERE role = 'owner' AND is_active = 1 ORDER BY id ASC LIMIT 1").get();
+  const profile = ownerDb.prepare("SELECT email, name FROM profile WHERE id = 1").get() || {};
+  const envEmail = normalizeEmail(process.env.OWNER_NOTIFY_EMAIL || process.env.OWNER_EMAIL || "");
+  const smtpUser = normalizeEmail(process.env.SMTP_USER || "");
+  const email = normalizeEmail(ownerUser?.email || envEmail || profile.email || smtpUser || "");
+  const name = ownerUser?.name || profile.name || "Workspace Owner";
+  return { email, name };
+}
+
 app.post("/api/auth/logout", (req, res) => {
   const rawToken = getSessionTokenFromReq(req);
-  deleteSession(authDb, rawToken);
+  const tokenHash = deleteSession(authDb, rawToken);
   clearSessionCookie(res);
+  if (isSupabaseConfigured() && tokenHash) {
+    deleteSessionFromSupabase(tokenHash, getPool()).catch(() => {});
+  }
   persistAuthAsync();
   res.json({ ok: true });
 });
 
-app.post("/api/auth/request-access", rateLimit(10, 60 * 60 * 1000), (req, res) => {
+app.post("/api/auth/request-access", rateLimit(10, 60 * 60 * 1000), async (req, res) => {
   const cleanEmail = normalizeEmail((req.body && req.body.email) || "");
   const name = String((req.body && req.body.name) || "").trim().slice(0, 120);
   const note = String((req.body && req.body.note) || "").trim().slice(0, 400);
@@ -283,17 +313,57 @@ app.post("/api/auth/request-access", rateLimit(10, 60 * 60 * 1000), (req, res) =
   if (existingUser) {
     return res.json({ ok: true, message: "If you already have an account, please sign in above." });
   }
-  const existingReq = authDb.prepare("SELECT id, status FROM access_requests WHERE email = ?").get(cleanEmail);
+  const existingReq = authDb.prepare("SELECT id, status, note FROM access_requests WHERE email = ?").get(cleanEmail);
+  let reqId;
+  let isReopened = false;
+  let referenceKey;
   if (existingReq) {
+    isReopened = existingReq.status !== "PENDING";
+    const noteChanged = String(existingReq.note || "") !== note;
     authDb.prepare("UPDATE access_requests SET name = ?, note = ?, status = 'PENDING', reviewed_at = NULL WHERE id = ?")
       .run(name, note, existingReq.id);
+    reqId = existingReq.id;
+    referenceKey = (isReopened || noteChanged)
+      ? `access-req-${reqId}-${Date.now()}`
+      : `access-req-${reqId}-pending-${Math.floor(Date.now() / (15 * 60 * 1000))}`;
   } else {
-    authDb.prepare("INSERT INTO access_requests (email, name, note, status) VALUES (?, ?, ?, 'PENDING')")
+    const ins = authDb.prepare("INSERT INTO access_requests (email, name, note, status) VALUES (?, ?, ?, 'PENDING')")
       .run(cleanEmail, name, note);
+    reqId = Number(ins.lastInsertRowid);
+    referenceKey = `access-req-${reqId}-${Date.now()}`;
   }
   persistAuthAsync();
+
+  const owner = resolveOwnerAlertRecipient();
+  const proto = req.get("x-forwarded-proto") || req.protocol || "https";
+  const host = req.get("host");
+  const appUrl = process.env.APP_BASE_URL || (host ? `${proto}://${host}` : "");
+  let mailAlert = { sent: false, reason: "SKIPPED" };
+  try {
+    mailAlert = await Promise.race([
+      sendAccessRequestAlert(ownerDb, {
+        requesterEmail: cleanEmail,
+        requesterName: name,
+        note,
+        requestId: reqId,
+        ownerEmail: owner.email,
+        ownerName: owner.name,
+        appUrl,
+        isReopened,
+        referenceKey
+      }),
+      new Promise(resolve => setTimeout(() => resolve({ sent: false, reason: "SMTP_TIMEOUT" }), 6000))
+    ]);
+  } catch (err) {
+    mailAlert = { sent: false, reason: err.message };
+  }
+  if (isSupabaseConfigured()) {
+    scheduleSupabaseSync(ownerDb, 1000);
+  }
+
   res.status(201).json({
     ok: true,
+    alertSent: Boolean(mailAlert?.sent),
     message: "Request submitted! The owner will review your email and share your sign-in credentials."
   });
 });
@@ -302,7 +372,10 @@ app.post("/api/auth/request-access", rateLimit(10, 60 * 60 * 1000), (req, res) =
 // Owner-Only User & Access Request Management
 // ==========================================
 
-app.get("/api/admin/access-requests", requireAuth, requireOwner, (_, res) => {
+app.get("/api/admin/access-requests", requireAuth, requireOwner, async (_, res) => {
+  if (isSupabaseConfigured()) {
+    await hydrateAuthFromSupabase(authDb, getPool()).catch(() => {});
+  }
   const requests = authDb.prepare("SELECT * FROM access_requests ORDER BY id DESC").all();
   const users = authDb.prepare("SELECT * FROM users ORDER BY id ASC").all().map(sanitizeUser);
   res.json({ requests, users });
@@ -364,6 +437,7 @@ app.patch("/api/admin/users/:id", requireAuth, requireOwner, (req, res) => {
     authDb.prepare("UPDATE users SET is_active = ? WHERE id = ?").run(is_active ? 1 : 0, uid);
     if (!is_active) {
       authDb.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
+      if (isSupabaseConfigured()) revokeUserSessionsInSupabase(uid, getPool()).catch(() => {});
     }
   }
   if (reset_password) {
@@ -372,6 +446,7 @@ app.patch("/api/admin/users/:id", requireAuth, requireOwner, (req, res) => {
       : generateTempPassword(14);
     authDb.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(hashPassword(tempPassword), uid);
     authDb.prepare("DELETE FROM sessions WHERE user_id = ?").run(uid);
+    if (isSupabaseConfigured()) revokeUserSessionsInSupabase(uid, getPool()).catch(() => {});
   }
   persistAuthAsync();
   res.json({
@@ -2379,14 +2454,15 @@ function requireAdminForConfigWrite(req, res, next) {
   next();
 }
 
-app.get("/api/config", (_, res) => {
+app.get("/api/config", (req, res) => {
   const isProd = process.env.NODE_ENV === "production";
+  const isOwner = req.user && req.user.role === "owner";
   const key = process.env.GEMINI_API_KEY || "";
   res.json({
     hasGeminiKey: Boolean(key),
     hasGroqKey: Boolean(process.env.GROQ_API_KEY),
     hasOpenRouterKey: Boolean(process.env.OPENROUTER_API_KEY),
-    maskedKey: (!isProd && key.length > 8) ? (key.slice(0, 4) + "..." + key.slice(-4)) : "",
+    maskedKey: (isOwner && !isProd && key.length > 8) ? (key.slice(0, 4) + "..." + key.slice(-4)) : "",
     port: process.env.PORT || 3000,
     dbBackend: dbBackendStatus.backend,
     aiStatus: getAiProviderStatus(),
@@ -2394,7 +2470,7 @@ app.get("/api/config", (_, res) => {
   });
 });
 
-app.post("/api/config", requireAdminForConfigWrite, (req, res) => {
+app.post("/api/config", requireOwner, requireAdminForConfigWrite, (req, res) => {
   const { gemini_api_key } = req.body || {};
   if (typeof gemini_api_key === "string") {
     process.env.GEMINI_API_KEY = gemini_api_key.trim();
@@ -2445,6 +2521,12 @@ async function startServer() {
 
 if (require.main === module) {
   startServer();
+  const shutdownFlush = async () => {
+    try { await flushSupabaseSync(ownerDb); } catch {}
+    process.exit(0);
+  };
+  process.on("SIGTERM", shutdownFlush);
+  process.on("SIGINT", shutdownFlush);
 }
 
 module.exports = { app, startServer };
