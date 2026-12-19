@@ -124,8 +124,18 @@ export async function renderDashNotifications(root) {
         </section>
 
         <section class="stack-md">
-          <h2 class="heading-md">Website &amp; Automation Activity</h2>
-          ${(jobs || []).length ? jobs.slice(0, 8).map(j => `
+          <h2 class="heading-md">Email &amp; Automation Activity</h2>
+          ${(logs || []).slice(0, 5).map(l => `
+            <article class="card-recessed row-between">
+              <div>
+                <strong>${esc(formatEnum(l.notification_type))}</strong>
+                <p class="body-sm">${esc(l.recipient_email)}${l.error_message ? ` · ${esc(l.error_message)}` : ""}</p>
+                <span class="badge-mono body-sm" style="font-size:11px;">${esc(l.sent_at)}</span>
+              </div>
+              <span class="badge ${l.status === "SENT" ? "badge-verified" : "badge-warning"}">${esc(l.status)}</span>
+            </article>
+          `).join("")}
+          ${(jobs || []).slice(0, 5).map(j => `
             <article class="card-recessed row-between">
               <div>
                 <strong>${esc(formatEnum(j.job_type))}</strong>
@@ -134,10 +144,11 @@ export async function renderDashNotifications(root) {
               </div>
               <span class="badge badge-neutral">${esc(j.status)}</span>
             </article>
-          `).join("") : renderEmptyState({
-            title: "No automation activity logged yet",
-            description: "Run source monitoring or discovery sweeps in Settings."
-          })}
+          `).join("")}
+          ${!(logs || []).length && !(jobs || []).length ? renderEmptyState({
+            title: "No activity logged yet",
+            description: "Save your email preferences or run discovery sweeps in Settings."
+          }) : ""}
         </section>
       </div>
     `;
@@ -146,6 +157,68 @@ export async function renderDashNotifications(root) {
     bindDashboardShellEvents(root);
 
     root.querySelector("#not-prefs-btn").onclick = () => navigate("/dashboard/settings");
+
+    root.querySelector("#not-save-prefs").onclick = async () => {
+      await api("/api/profile", {
+        method: "PUT",
+        body: JSON.stringify({
+          email: root.querySelector("#not-email").value.trim(),
+          email_notifications_enabled: Number(root.querySelector("#not-optin").value),
+          email_digest_frequency: root.querySelector("#not-freq").value,
+          email_min_match_score: Number(root.querySelector("#not-minscore").value),
+          email_include_outreach: Number(root.querySelector("#not-inc-out").value),
+          email_include_deadlines: Number(root.querySelector("#not-inc-dl").value)
+        })
+      });
+      showToast("Personalized email preferences saved");
+      renderDashNotifications(root);
+    };
+
+    root.querySelector("#not-preview-btn").onclick = async () => {
+      try {
+        const preview = await api("/api/notifications/digest-preview");
+        openModal({
+          title: `Email Preview — ${preview.subject}`,
+          bodyHtml: `
+            <div class="stack-md">
+              <div class="row-wrap">
+                <span class="badge badge-verified">${preview.topMatches?.length || 0} Personalized Matches</span>
+                <span class="badge badge-neutral">${preview.reminders?.length || 0} Deadlines</span>
+                ${preview.outreach ? `<span class="badge badge-secondary">Outreach ${preview.outreach.sentCount}/${preview.outreach.goal}</span>` : ""}
+              </div>
+              <div style="border:1px solid var(--border); border-radius:8px; overflow:hidden; max-height:420px; overflow-y:auto;">
+                ${preview.html || `<pre style="padding:12px;">${esc(preview.text || "")}</pre>`}
+              </div>
+            </div>
+          `,
+          footerHtml: `<button type="button" class="btn btn-secondary btn-sm" id="pv-close">Close</button>`,
+          onMount: m => { m.querySelector("#pv-close").onclick = closeModal; }
+        });
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+
+    root.querySelector("#not-send-digest").onclick = async () => {
+      try {
+        const res = await api("/api/notifications/send-personalized", { method: "POST", body: JSON.stringify({ force: true }) });
+        showToast(res.sent ? `Personalized digest sent (${res.matchesCount} matches)` : `Skipped: ${res.reason || "SMTP not configured"}`);
+        renderDashNotifications(root);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+
+    root.querySelector("#not-send-test").onclick = async () => {
+      try {
+        const res = await api("/api/notifications/test-email", { method: "POST" });
+        showToast(res.sent ? "Test alert sent" : `Skipped: ${res.reason || "SMTP not configured"}`);
+        renderDashNotifications(root);
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    };
+
     root.querySelectorAll("[data-dismiss-rem]").forEach(btn => {
       btn.onclick = async () => {
         await api(`/api/reminders/${btn.dataset.dismissRem}/dismiss`, { method: "PATCH" });
@@ -159,10 +232,10 @@ export async function renderDashNotifications(root) {
         title: "Add Custom Reminder",
         bodyHtml: `
           <form id="rem-modal-form" class="stack-md">
-            <div class="field"><label>Title *</label><input name="title" class="input" required placeholder="e.g. Email Prof. regarding LOR"></div>
+            <div class="field"><label>Title *</label><input name="title" class="input" required placeholder="e.g. Email founder regarding backend internship"></div>
             <div class="field"><label>Due Date *</label><input name="due_date" type="date" class="input" required></div>
             <div class="field"><label>Category</label>
-              <select name="reminder_type" class="select"><option value="DEADLINE">Application Deadline</option><option value="FOLLOW_UP">Follow-Up</option><option value="CUSTOM">Custom</option></select>
+              <select name="reminder_type" class="select"><option value="DEADLINE">Application Deadline</option><option value="FOLLOW_UP">Follow-Up</option><option value="OUTREACH">Startup Outreach</option><option value="CUSTOM">Custom</option></select>
             </div>
           </form>
         `,
