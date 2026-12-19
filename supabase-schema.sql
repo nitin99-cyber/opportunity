@@ -389,3 +389,42 @@ CREATE TABLE IF NOT EXISTS jobs (
   summary TEXT DEFAULT '',
   error_log TEXT DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS outreach_targets (
+  id SERIAL PRIMARY KEY,
+  company_name TEXT NOT NULL,
+  website TEXT DEFAULT '',
+  domain TEXT DEFAULT '',
+  sector TEXT DEFAULT '',
+  stage TEXT DEFAULT 'Startup',
+  location TEXT DEFAULT 'India / Remote',
+  tech_stack TEXT DEFAULT '',
+  why_fit TEXT DEFAULT '',
+  contact_name TEXT DEFAULT '',
+  contact_role TEXT DEFAULT 'Founder / Engineering Lead',
+  contact_email TEXT DEFAULT '',
+  linkedin_url TEXT DEFAULT '',
+  source TEXT DEFAULT 'CURATED',
+  match_score INTEGER DEFAULT 0,
+  status TEXT DEFAULT 'QUEUED',
+  channel TEXT DEFAULT 'BOTH',
+  email_subject TEXT DEFAULT '',
+  email_draft TEXT DEFAULT '',
+  linkedin_note TEXT DEFAULT '',
+  linkedin_dm TEXT DEFAULT '',
+  week_key TEXT DEFAULT '',
+  sent_at TEXT,
+  follow_up_at TEXT,
+  notes TEXT DEFAULT '',
+  created_at TIMESTAMPTZ DEFAULT NOW(),
+  updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Idempotent column additions for existing Supabase deployments
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_digest_frequency TEXT DEFAULT 'WEEKLY';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_min_match_score INTEGER DEFAULT 60;
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_include_outreach INTEGER DEFAULT 1;
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS email_include_deadlines INTEGER DEFAULT 1;
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_roles TEXT DEFAULT 'Software Engineering Intern, Backend Intern, AI/ML Intern, Cybersecurity Intern, Research Intern';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS target_company_types TEXT DEFAULT 'ALL';
+ALTER TABLE profile ADD COLUMN IF NOT EXISTS weekly_outreach_goal INTEGER DEFAULT 10;
