@@ -28,5 +28,8 @@ export const ICON = {
   building: (c = "") => svg(`<path d="M3.5 16.5h13M5.5 16.5V5.5l4.5-2 4.5 2v11M8.5 9h1M11.5 9h1M8.5 12h1M11.5 12h1"/>`, c),
   layers: (c = "") => svg(`<polygon points="10 3 17 6.5 10 10 3 6.5 10 3"/><path d="M3 10l7 3.5 7-3.5M3 13.5L10 17l7-3.5"/>`, c),
   refresh: (c = "") => svg(`<path d="M16 4.5v3.8h-3.8"/><path d="M15.6 11.5A5.8 5.8 0 1114.2 6l1.8 2.3"/>`, c),
+  send: (c = "") => svg(`<path d="M17 3L9.5 10.5M17 3l-4.8 14-2.7-6.5L3 7.8 17 3z"/>`, c),
+  mail: (c = "") => svg(`<rect x="3" y="4.5" width="14" height="11" rx="1.5"/><path d="M3.5 5.5l6.5 5 6.5-5"/>`, c),
+  copy: (c = "") => svg(`<rect x="7" y="7" width="9" height="9" rx="1.5"/><path d="M13 7V5a1.5 1.5 0 00-1.5-1.5H5A1.5 1.5 0 003.5 5v6.5A1.5 1.5 0 005 13h2"/>`, c),
   spinner: (c = "") => svg(`<circle cx="10" cy="10" r="7" stroke-opacity="0.22"/><path d="M17 10a7 7 0 00-7-7"/>`, `icon-spin ${c}`)
 };
