@@ -35,9 +35,28 @@ export async function renderDashExplorer(root) {
         <p class="body-md">Defaults: Worldwide · All types · Fully funded preferred · All modes · Summer 2027.</p>
       </div>
       <div class="row-wrap">
+        <button type="button" class="btn btn-primary btn-sm" id="exp-live-scan-btn">${ICON.sparkles("sm")} Scan Live for My Resume</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="exp-launchers-btn">${ICON.external("sm")} LinkedIn &amp; Startup Search</button>
         <button type="button" class="btn btn-secondary btn-sm" id="exp-verify-btn">${ICON.shield("sm")} Verify Link / Photo</button>
         <button type="button" class="btn btn-secondary btn-sm" id="exp-reset-btn">Reset to Defaults</button>
-        <button type="button" class="btn btn-primary btn-sm" id="exp-add-btn">${ICON.plus("sm")} Add Opportunity</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="exp-add-btn">${ICON.plus("sm")} Add Opportunity</button>
+      </div>
+    </section>
+
+    <section class="card row-between animate-reveal" style="padding:14px 18px; gap:12px;">
+      <div class="stack-sm" style="flex:1; min-width:240px;">
+        <strong style="font-size:13px;">Personalized Live Web Sweep (Uses Your Resume Skills &amp; Preferences)</strong>
+        <span class="body-sm">Search MNC career portals, YC/startup ATS boards, LinkedIn hiring posts, or academic labs — not generic spam.</span>
+      </div>
+      <div class="row-wrap">
+        <select id="exp-sweep-scope" class="select" style="width:auto; min-width:190px;">
+          <option value="ALL">All Authentic Sources</option>
+          <option value="TECH_MNC">Tech MNCs &amp; Big Tech</option>
+          <option value="STARTUP">Startups (YC / ATS / Wellfound)</option>
+          <option value="LINKEDIN_PEOPLE">LinkedIn Jobs &amp; Founder Posts</option>
+          <option value="ACADEMIC">IIT / NIT / IIIT / Gov / Global</option>
+        </select>
+        <button type="button" class="btn btn-primary btn-xs" id="exp-sweep-go">Run Sweep</button>
       </div>
     </section>
 
@@ -123,12 +142,13 @@ export async function renderDashExplorer(root) {
               <label for="exp-inst">Organization Type</label>
               <select id="exp-inst" class="select">
                 <option value="ALL" ${f.institution_type === "ALL" ? "selected" : ""}>All Organizations</option>
+                <option value="COMPANY" ${f.institution_type === "COMPANY" ? "selected" : ""}>Tech MNCs &amp; Companies</option>
+                <option value="STARTUP" ${f.institution_type === "STARTUP" ? "selected" : ""}>Startups</option>
                 <option value="IIT" ${f.institution_type === "IIT" ? "selected" : ""}>IITs (23)</option>
                 <option value="NIT" ${f.institution_type === "NIT" ? "selected" : ""}>NITs (31)</option>
                 <option value="IIIT" ${f.institution_type === "IIIT" ? "selected" : ""}>IIITs (26)</option>
                 <option value="GOV_RESEARCH" ${f.institution_type === "GOV_RESEARCH" ? "selected" : ""}>Government Research Orgs</option>
                 <option value="INTERNATIONAL" ${f.institution_type === "INTERNATIONAL" ? "selected" : ""}>International Universities &amp; Labs</option>
-                <option value="COMPANY" ${f.institution_type === "COMPANY" ? "selected" : ""}>Companies</option>
               </select>
             </div>
 
