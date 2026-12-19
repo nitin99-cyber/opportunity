@@ -1530,6 +1530,188 @@ GitHub repository github.com/nitin99-cyber/wifilogin
     assert.ok(emptyProjKit.tool_payloads.resume.missing_evidence_plan.some(m => m.what_is_absent.includes("No saved projects")));
   });
 
+  // 30. Personalized Email Digest, MNC/Startup/LinkedIn Discovery, Weekly 10-Startup Outreach & PWA
+  console.log("\n[30] Personalized Digest, MNC/Startup/LinkedIn Discovery & Weekly 10-Startup Outreach Tests:");
+  await asyncTest("Discovery supports MNCs, Startups, LinkedIn hiring leads, and personalized search launchers", async () => {
+    const { buildPersonalizedSearchLaunchers } = require("../lib/discovery");
+    const { evaluateSourceWithHeuristics } = require("../lib/source-verifier");
+    const { refineAndIngestCandidate } = require("../lib/ingestor");
+
+    // 1. Catalog & ATS recognition
+    const atsEval = evaluateSourceWithHeuristics({
+      url: "https://boards.greenhouse.io/razorpay/jobs/12345",
+      name: "Backend Intern",
+      organization: "Razorpay"
+    });
+    assert.ok(atsEval.authenticity_score >= 85 && atsEval.is_official, "Greenhouse ATS board must score >= 85");
+
+    // 2. Resume-driven query generation across TECH_MNC, STARTUP, LINKEDIN_PEOPLE
+    testDb.prepare("UPDATE profile SET skills='Rust, Go, Kubernetes, Cybersecurity', target_roles='Systems Intern', preferred_locations='Bengaluru, Remote' WHERE id=1").run();
+    const prof = testDb.prepare("SELECT * FROM profile WHERE id=1").get();
+    const engine = new DiscoveryEngine(testDb);
+    const mncQueries = engine.buildSpecDrivenQueries(prof, { institution_scope: "TECH_MNC" });
+    const startupQueries = engine.buildSpecDrivenQueries(prof, { institution_scope: "STARTUP" });
+    const liQueries = engine.buildSpecDrivenQueries(prof, { institution_scope: "LINKEDIN_PEOPLE" });
+    assert.ok(mncQueries.some(q => q.category === "TECH_MNC" && /Rust|Go|careers\.google\.com/i.test(q.query)));
+    assert.ok(startupQueries.some(q => q.category === "STARTUP" && /workatastartup|wellfound|Rust|Go/i.test(q.query)));
+    assert.ok(liQueries.some(q => q.category === "LINKEDIN_JOBS" || q.category === "LINKEDIN_PEOPLE"));
+
+    // 3. Personalized launchers reflect user resume skills & location
+    const launchers = buildPersonalizedSearchLaunchers(prof, testDb);
+    assert.ok(launchers.length >= 5);
+    assert.ok(launchers.some(l => l.url.includes("linkedin.com/jobs/search") && l.url.includes("Bengaluru")));
+    assert.ok(launchers.some(l => l.url.includes("linkedin.com/search/results/content")));
+    assert.ok(launchers.some(l => l.url.includes("workatastartup.com")));
+
+    // 4. Search-indexed LinkedIn lead ingests cleanly even when direct HTTP fetch is skipped/blocked
+    const liRes = await refineAndIngestCandidate(testDb, {
+      url: "https://www.linkedin.com/jobs/view/software-engineering-intern-at-acme-99887766",
+      title: "Software Engineering Intern — Acme Cloud",
+      snippet: "Acme Cloud is hiring B.Tech CSE summer research & backend engineering interns in Bengaluru. Stipend Rs. 50,000/month.",
+      organization: "Acme Cloud"
+    }, { skipFetch: true });
+    assert.strictEqual(liRes.status, "EXTRACTED");
+    assert.strictEqual(liRes.opportunity.verification_status, "PARTIALLY_VERIFIED");
+  });
+
+  await asyncTest("Weekly 10-Startup Outreach prepares 10 grounded Email + LinkedIn drafts and tracks weekly quota", async () => {
+    const {
+      prepareWeeklyStartupBatch,
+      getWeeklyOutreachSummary,
+      generateStartupOutreachDrafts,
+      getCurrentWeekKey
+    } = require("../lib/outreach");
+
+    // Add a real project to verify grounded citation in outreach drafts
+    testDb.prepare("INSERT INTO profile_projects (profile_id, title, tech_stack, description, source, verified_by_user) VALUES (1, 'ZeroTrust Packet Filter', 'Python, Linux, Docker', 'eBPF packet inspection', 'manual', 1)").run();
+
+    const summary = await prepareWeeklyStartupBatch(testDb, { goal: 10, skipAi: true });
+    assert.strictEqual(summary.goal, 10);
+    const weekTargets = summary.targets.filter(t => t.week_key === summary.weekKey);
+    assert.strictEqual(weekTargets.length, 10, "Must prepare exactly 10 startups for current week");
+    assert.ok(weekTargets.every(t => t.email_subject && t.email_draft && t.linkedin_note && t.linkedin_dm));
+    assert.ok(weekTargets.every(t => t.linkedin_note.length <= 300), "LinkedIn connection note must fit 300-char limit");
+    assert.ok(weekTargets.some(t => t.email_draft.includes("ZeroTrust Packet Filter")), "Outreach email must cite actual saved project");
+
+    // Refresh single draft deterministically
+    const refreshed = await generateStartupOutreachDrafts(testDb, weekTargets[0], null, { skipAi: true });
+    assert.ok(refreshed.linkedin_note.length <= 300);
+
+    // Mark first target SENT and verify weekly quota increments
+    testDb.prepare("UPDATE outreach_targets SET status='SENT', sent_at=CURRENT_TIMESTAMP WHERE id=?").run(weekTargets[0].id);
+    const after = getWeeklyOutreachSummary(testDb);
+    assert.strictEqual(after.weekKey, getCurrentWeekKey());
+    assert.strictEqual(after.sentCount, 1);
+    assert.strictEqual(after.remaining, 9);
+  });
+
+  await asyncTest("Personalized Email Digest builds tailored matches + outreach and deduplicates per frequency", async () => {
+    const { buildPersonalizedDigest, dispatchPersonalizedDigest } = require("../lib/mailer");
+
+    testDb.prepare(`
+      UPDATE profile SET
+        email='builder@example.com',
+        email_notifications_enabled=1,
+        email_digest_frequency='WEEKLY',
+        email_min_match_score=40,
+        email_include_outreach=1
+      WHERE id=1
+    `).run();
+
+    const digest = buildPersonalizedDigest(testDb);
+    assert.ok(digest.subject.includes("Opportunity Radar"));
+    assert.ok(digest.html.includes("Weekly Startup Outreach"));
+    assert.ok(digest.topMatches.length >= 1);
+
+    let sentEmails = [];
+    const mockTransport = {
+      sendMail: async (opts) => { sentEmails.push(opts); return { messageId: `mock-${sentEmails.length}` }; }
+    };
+
+    const first = await dispatchPersonalizedDigest(testDb, { transportOverride: mockTransport });
+    assert.strictEqual(first.sent, true);
+    assert.strictEqual(sentEmails.length, 1);
+
+    // Same week automatic run must deduplicate
+    const second = await dispatchPersonalizedDigest(testDb, { transportOverride: mockTransport });
+    assert.strictEqual(second.sent, false);
+    assert.strictEqual(second.reason, "ALREADY_SENT_DEDUP");
+    assert.strictEqual(sentEmails.length, 1);
+
+    // Manual force send still delivers
+    const forced = await dispatchPersonalizedDigest(testDb, { force: true, transportOverride: mockTransport });
+    assert.strictEqual(forced.sent, true);
+    assert.strictEqual(sentEmails.length, 2);
+  });
+
+  await asyncTest("HTTP API for Outreach, Launchers, Personalized Digest Preview & PWA assets works end-to-end", async () => {
+    const fs = require("fs");
+    assert.ok(fs.existsSync(path.join(__dirname, "..", "public", "manifest.json")));
+    assert.ok(fs.existsSync(path.join(__dirname, "..", "public", "sw.js")));
+    assert.ok(fs.existsSync(path.join(__dirname, "..", "public", "icon.svg")));
+
+    const httpDbPath = path.join(__dirname, "test-http-outreach.db");
+    for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(httpDbPath + ext); } catch {} }
+
+    const prevDbEnv = process.env.RADAR_DB_PATH;
+    const prevSchedEnv = process.env.DISABLE_BACKGROUND_SCHEDULER;
+    const prevSupa = process.env.DATABASE_URL;
+    process.env.RADAR_DB_PATH = httpDbPath;
+    process.env.DISABLE_BACKGROUND_SCHEDULER = "true";
+    process.env.DATABASE_URL = "";
+
+    let server;
+    try {
+      delete require.cache[require.resolve("../server")];
+      const { app } = require("../server");
+      server = await new Promise(resolve => {
+        const s = app.listen(0, "127.0.0.1", () => resolve(s));
+      });
+      const base = `http://127.0.0.1:${server.address().port}`;
+
+      // Launchers endpoint
+      const lRes = await (await fetch(`${base}/api/discovery/launchers`)).json();
+      assert.ok(Array.isArray(lRes.launchers) && lRes.launchers.length >= 5);
+
+      // Prepare weekly 10 startups
+      const prep = await (await fetch(`${base}/api/outreach/prepare-weekly`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skipAi: true })
+      })).json();
+      assert.strictEqual(prep.ok, true);
+      assert.strictEqual(prep.goal, 10);
+      assert.strictEqual(prep.targets.filter(t => t.week_key === prep.weekKey).length, 10);
+
+      // Mark one startup SENT -> increments sentCount and creates follow-up reminder
+      const firstTarget = prep.targets[0];
+      const patchRes = await (await fetch(`${base}/api/outreach/${firstTarget.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: "SENT", channel: "LINKEDIN", contact_email: "cto@startup.io" })
+      })).json();
+      assert.strictEqual(patchRes.summary.sentCount, 1);
+      assert.strictEqual(patchRes.target.contact_email, "cto@startup.io");
+
+      // Digest preview endpoint
+      const preview = await (await fetch(`${base}/api/notifications/digest-preview`)).json();
+      assert.ok(preview.subject && preview.html && preview.outreach.sentCount === 1);
+
+      // PWA manifest served over HTTP
+      const manifestRes = await fetch(`${base}/manifest.json`);
+      assert.strictEqual(manifestRes.status, 200);
+      const manifestJson = await manifestRes.json();
+      assert.strictEqual(manifestJson.display, "standalone");
+    } finally {
+      if (server) await new Promise(r => server.close(r));
+      delete require.cache[require.resolve("../server")];
+      if (prevDbEnv === undefined) delete process.env.RADAR_DB_PATH; else process.env.RADAR_DB_PATH = prevDbEnv;
+      if (prevSchedEnv === undefined) delete process.env.DISABLE_BACKGROUND_SCHEDULER; else process.env.DISABLE_BACKGROUND_SCHEDULER = prevSchedEnv;
+      if (prevSupa !== undefined) process.env.DATABASE_URL = prevSupa;
+      for (const ext of ["", "-wal", "-shm"]) { try { fs.unlinkSync(httpDbPath + ext); } catch {} }
+    }
+  });
+
   console.log("\n==========================================");
   console.log(`TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
   console.log("==========================================");
