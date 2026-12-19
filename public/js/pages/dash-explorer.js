@@ -329,6 +329,56 @@ export async function renderDashExplorer(root) {
 
   root.querySelector("#exp-verify-btn").onclick = () => { window.location.hash = "#/dashboard/verify"; };
 
+  const runLiveSweep = async () => {
+    const scope = root.querySelector("#exp-sweep-scope")?.value || "ALL";
+    showToast(`Searching ${scope.replace(/_/g, " ")} tailored to your resume…`);
+    try {
+      const r = await api("/api/discovery/run", {
+        method: "POST",
+        body: JSON.stringify({
+          run_type: "SEARCH",
+          autoIngest: true,
+          ingestLimit: 14,
+          specs: { institution_scope: scope, keywords: f.q || "" }
+        })
+      });
+      showToast(`Found ${r.urlsFound} URLs · +${r.opportunitiesCreated} added · ${r.opportunitiesUpdated} updated`);
+      loadOpps();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+  root.querySelector("#exp-live-scan-btn").onclick = runLiveSweep;
+  root.querySelector("#exp-sweep-go").onclick = runLiveSweep;
+
+  root.querySelector("#exp-launchers-btn").onclick = async () => {
+    try {
+      const res = await api("/api/discovery/launchers");
+      const launchers = res.launchers || [];
+      openModal({
+        title: "Personalized LinkedIn, Startup & MNC Search",
+        bodyHtml: `
+          <div class="stack-md">
+            <p class="body-sm">Pre-built live search links generated directly from your resume skills, target roles, and preferred locations. Opens verified portals without scraping walls.</p>
+            ${launchers.map(l => `
+              <div class="card-recessed row-between" style="padding:12px 14px;">
+                <div style="flex:1; min-width:200px;">
+                  <div class="row-wrap"><strong style="font-size:14px;">${esc(l.platform)}</strong> <span class="badge badge-verified" style="font-size:11px;">${esc(l.badge)}</span></div>
+                  <p class="body-sm" style="margin-top:4px;">${esc(l.description)}</p>
+                </div>
+                <a class="btn btn-primary btn-xs" href="${esc(l.url)}" target="_blank" rel="noopener">Open Search ${ICON.external("sm")}</a>
+              </div>
+            `).join("")}
+          </div>
+        `,
+        footerHtml: `<button type="button" class="btn btn-secondary btn-sm" id="ln-close">Close</button>`,
+        onMount: m => { m.querySelector("#ln-close").onclick = closeModal; }
+      });
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  };
+
   root.querySelector("#exp-reset-btn").onclick = () => {
     resetExplorerDefaults();
     showToast("Explorer filters reset to defaults");
