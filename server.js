@@ -9,7 +9,7 @@ const { setupSchema } = require("./lib/schema");
 const { seedDatabase } = require("./lib/seed-data");
 const { calculateMatchScore } = require("./lib/matcher");
 const { verifyOpportunity } = require("./lib/verification");
-const { DiscoveryEngine } = require("./lib/discovery");
+const { DiscoveryEngine, buildPersonalizedSearchLaunchers } = require("./lib/discovery");
 const { SourceFetcher } = require("./lib/fetcher");
 const { ReminderManager } = require("./lib/reminders");
 const { JobScheduler } = require("./lib/scheduler");
@@ -20,9 +20,19 @@ const { evaluateExternalInternship } = require("./lib/evaluator");
 const { generateApplicationKit, regenerateKitSection, buildDeterministicKit, formatKitRow, syncLegacyColumnsFromPayloads } = require("./lib/kit-generator");
 const { buildPersonalizationContext, detectUnsupportedClaims } = require("./lib/studio-context");
 const { getAiProviderStatus, generateStructuredJson } = require("./lib/ai-provider");
-const { sendOptInNotification, dispatchDeadlineAlerts, isSmtpConfigured } = require("./lib/mailer");
+const { sendOptInNotification, dispatchDeadlineAlerts, buildPersonalizedDigest, dispatchPersonalizedDigest, isSmtpConfigured } = require("./lib/mailer");
 const { initSupabasePersistence, scheduleSupabaseSync, isSupabaseConfigured } = require("./lib/postgres");
 const { extractResearchersFromHtml, upsertDiscoveredResearchers, syncResearcherOpportunityLinks } = require("./lib/researcher-discovery");
+const {
+  getCurrentWeekKey,
+  addDaysIso,
+  scoreStartupForProfile,
+  buildLinkedinPeopleSearchUrl,
+  generateStartupOutreachDrafts,
+  discoverStartupsForProfile,
+  prepareWeeklyStartupBatch,
+  getWeeklyOutreachSummary
+} = require("./lib/outreach");
 const { safeFetch } = require("./lib/ssrf");
 const { canonicalizeUrl } = require("./lib/url-utils");
 
